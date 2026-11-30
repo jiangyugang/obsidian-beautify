@@ -1261,8 +1261,8 @@ class OrderModal extends obsidian.Modal {
     this.contentEl.createDiv({
       cls: "eoe-hint",
       text: zh
-        ? "拖动行调整顺序;也可以点选一行后按 Alt+↑/↓ 移动,Alt+Shift+↑/↓ 置顶/置底。"
-        : "Drag rows to reorder; or click a row and press Alt+↑/↓ to move it, Alt+Shift+↑/↓ for top/bottom.",
+        ? "拖动行调整顺序,或点行尾的按钮一位一位移动、置顶/置底;也可以点选一行后按 Alt+↑/↓ 移动,Alt+Shift+↑/↓ 置顶/置底。"
+        : "Drag rows to reorder, or use the row's buttons to step, jump to top/bottom; you can also click a row and press Alt+↑/↓ to move it, Alt+Shift+↑/↓ for top/bottom.",
     });
     this.initialNames = this.currentNames();
     this.refreshActionStates();
@@ -1401,8 +1401,14 @@ class OrderModal extends obsidian.Modal {
       });
       return btn;
     };
+    // Step buttons make the list reorderable by TOUCH (no drag, no Alt+keys
+    // on a phone) and are handy with a mouse too; top/bottom stay for jumps.
+    const up = mkBtn("arrow-up", zh ? "上移一位" : "Move up", () => this.moveRow(row, "up"));
+    const down = mkBtn("arrow-down", zh ? "下移一位" : "Move down", () => this.moveRow(row, "down"));
     const top = mkBtn("chevrons-up", zh ? "移到顶部" : "Move to top", () => this.moveRow(row, "top"));
     const bottom = mkBtn("chevrons-down", zh ? "移到底部" : "Move to bottom", () => this.moveRow(row, "bottom"));
+    row.__bnUp = up;
+    row.__bnDown = down;
     row.__bnTop = top;
     row.__bnBottom = bottom;
     if (entry.folder) {
@@ -1472,9 +1478,12 @@ class OrderModal extends obsidian.Modal {
   }
   refreshActionStates() {
     const rows = this.rows();
+    const last = rows.length - 1;
     rows.forEach((row, i) => {
+      if (row.__bnUp) row.__bnUp.disabled = i === 0;
+      if (row.__bnDown) row.__bnDown.disabled = i === last;
       if (row.__bnTop) row.__bnTop.disabled = i === 0;
-      if (row.__bnBottom) row.__bnBottom.disabled = i === rows.length - 1;
+      if (row.__bnBottom) row.__bnBottom.disabled = i === last;
     });
   }
   currentNames() {
@@ -2085,6 +2094,7 @@ const I18N_EN = {
     "Copy the text below into a note. Drafts remain available even if their original folder was moved or deleted.",
   selectText: "Select text",
   toggleHidden: "Toggle hidden files",
+  toggleOutline: "Toggle floating outline for this note",
   setOrderRoot: "Set explorer order for vault root",
   clearOrderRoot: "Clear explorer order for vault root",
   moveUp: "Move up",
@@ -2123,6 +2133,7 @@ const I18N_ZH = {
   recoveryHelp: "可复制下方文本并粘贴到笔记中。即使原目录已移动或删除,草稿仍会保留。",
   selectText: "选择全文",
   toggleHidden: "显示/隐藏被隐藏的文件",
+  toggleOutline: "切换当前笔记的悬浮大纲",
   setOrderRoot: "设置库根目录排序",
   clearOrderRoot: "清除库根目录排序",
   moveUp: "上移",
@@ -2696,10 +2707,20 @@ function bnTaskDateEditorExtension(plugin) {
   const Holder = function (view) {
     this.decorations = build(view);
   };
+  // Obsidian's bundled @codemirror/view (asar) calls the plugin VALUE's own
+  // update(vu) / destroy() METHODS on every non-empty update and ignores the
+  // spec's update/destroy callbacks — the old callback-only form never
+  // rebuilt, so the toggle did nothing and new task lines stayed unhidden.
+  // Define both: the method serves current builds, the callbacks older ones.
+  Holder.prototype.update = function (vu) {
+    this.decorations = build(vu.view);
+  };
+  Holder.prototype.destroy = function () {};
   return ViewPlugin.fromClass(Holder, {
     decorations: (v) => v.decorations,
     update: (v, vu) => {
       v.decorations = build(vu.view);
+      return v;
     },
     destroy: () => {},
   });
@@ -3170,7 +3191,7 @@ var TaskEditModal = class extends obsidian.Modal {
     // instead of a bare YYYY-MM-DD text field; v2.5.0: two-column grid;
     // v2.5.1: the extra clear button is gone — it crowded the control and
     // made rows wrap (clearing a date: focus the field, delete the text)
-    var dateGrid = this.contentEl.createDiv({ cls: "bn-task-modal-dates" });
+    var dateGrid = null; // created below, after the icon row (see comment there)
     var bindDate = (key) => {
       var setting = new obsidian.Setting(dateGrid).setName(key.label);
       var input = setting.controlEl.createEl("input", {
@@ -3198,6 +3219,19 @@ var TaskEditModal = class extends obsidian.Modal {
           .setValue(t.status)
           .onChange((v) => (fields.status = v));
       });
+    // Priority as a dropdown too: the matrix cards set it by DRAGGING, which
+    // touch cannot do — this keeps the quadrant assignable on a phone (and
+    // is simply faster with a mouse).
+    {
+      const names = zh
+        ? { none: "无", highest: "最高", high: "高", medium: "中", low: "低", lowest: "最低" }
+        : { none: "None", highest: "Highest", high: "High", medium: "Medium", low: "Low", lowest: "Lowest" };
+      new obsidian.Setting(this.contentEl).setName(zh ? "优先级" : "Priority").addDropdown((drop) => {
+        for (const [icon, name] of TASK_PRIORITIES)
+          drop.addOption(icon, icon ? icon + " " + names[name] : names.none);
+        drop.setValue(t.priority || "").onChange((v) => (fields.priority = v));
+      });
+    }
     var iconSetting = new obsidian.Setting(this.contentEl).setName(
       zh ? "图标(行首表情)" : "Icon (leading emoji)"
     );
@@ -3220,6 +3254,10 @@ var TaskEditModal = class extends obsidian.Modal {
         });
       });
     });
+    // The date grid is appended AFTER the icon row so the modal reads top-down
+    // description → status → icon → dates → buttons. It used to be created
+    // first (before the description Setting) and so floated above everything.
+    dateGrid = this.contentEl.createDiv({ cls: "bn-task-modal-dates" });
     bindDate({ name: "createdDate", label: zh ? "➕ 创建日期" : "➕ Created" });
     bindDate({ name: "startDate", label: zh ? "🛫 开始日期" : "🛫 Start" });
     bindDate({ name: "scheduledDate", label: zh ? "⏳ 计划日期" : "⏳ Scheduled" });
@@ -3313,6 +3351,713 @@ function bnRenderCrumbMenu(plugin, menu, folderPath) {
 }
 
 // ---------------------------------------------------------------------------
+// §6b floating outline — right-edge hover bar
+// ---------------------------------------------------------------------------
+// A thin bar on the right edge of every note (live preview, source mode and
+// reading view alike), one dash per top-level heading, level-indented;
+// hovering it expands a clickable outline to its left. Design "B": no layout
+// shift — the 18px bar sits over the right margin (inside the scrollbar) and
+// the open panel overlays the text, closing on mouse-leave / Esc. The
+// current (top visible) heading is highlighted in both bar and panel.
+//
+// Line numbers are the only source of truth, so the two drivers are
+// symmetric and never query rendered headings (the reading view renders
+// sections lazily — headings far from the viewport are not in the DOM yet):
+//   • live preview / source: a CM6 ViewPlugin (one instance per editor) owns
+//     the note's node — the list is re-parsed from view.state.doc on change,
+//     the top line comes from the scroller position (lineBlockAtHeight), a
+//     click dispatches an EditorView.scrollIntoView effect (no cursor move).
+//   • reading view: the plugin's sync binds the node to .markdown-preview-view
+//     — list parsed from view.data, top line = previewMode.get(), click =
+//     previewMode.applyScroll(line).
+// The node (div.bn-outline) is a child of the view's containerEl — the
+// .workspace-leaf-content that holds .view-header and .view-content (the
+// asar's View ctor: containerEl.createDiv("workspace-leaf-content"), then
+// ItemView adds contentEl = .view-content) — and is positioned against that
+// element (position: relative in app.css), below the header and never
+// scrolling with the content.
+//
+// Per-note memory: frontmatter `bn-outline: true|false` overrides the global
+// setting, absent = follow it. Written by the toggle command or the panel's
+// eye-off button via fileManager.processFrontMatter (same path as
+// auto-view-mode), so __isEmptyHomeBody must count this key as "empty" too.
+const BN_OUTLINE_KEY = "bn-outline";
+const BN_OUTLINE_MIN_OPTIONS = [1, 2, 3, 5];
+
+// Display text of a heading line: inline markup stripped (bold / highlight /
+// strike / code marks; links keep their text; comments and embeds dropped).
+function bnHeadingText(raw) {
+  let s = String(raw || "");
+  s = s.replace(/%%[\s\S]*?%%/g, " ").replace(/<!--[\s\S]*?-->/g, " ");
+  s = s.replace(/!\[\[[^\]]*\]\]/g, " ").replace(/\[\[([^\]|]*\|)?([^\]]+)\]\]/g, "$2");
+  s = s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
+  s = s.replace(/\*\*|__|==|~~|`+/g, "");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+// Top-level ATX headings outside frontmatter and fenced code blocks.
+// Returns [{level, text, line}] with a 0-based line, in document order.
+// Mirrors what Obsidian's own outline lists for a note (CommonMark rules:
+// ≤3 leading spaces, 1–6 hashes, whitespace or end of line after them,
+// optional closing hash run).
+function bnParseHeadings(text) {
+  const out = [];
+  const lines = String(text || "").split("\n");
+  let inFront = false;
+  let fence = null; // { ch, len } of the open code fence
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    if (line.charCodeAt(line.length - 1) === 13) line = line.slice(0, -1);
+    if (i === 0 && /^---[ \t]*$/.test(line)) {
+      inFront = true;
+      continue;
+    }
+    if (inFront) {
+      if (/^(---|\.\.\.)[ \t]*$/.test(line)) inFront = false;
+      continue;
+    }
+    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (f) {
+      if (!fence) fence = { ch: f[1].charAt(0), len: f[1].length };
+      else if (f[1].charAt(0) === fence.ch && f[1].length >= fence.len && f[2].trim() === "")
+        fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const m = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/.exec(line);
+    if (!m) continue;
+    let body = m[2] || "";
+    if (/^[ \t]*#+[ \t]*$/.test(body)) body = ""; // only a closing run → empty heading
+    else body = body.replace(/[ \t]+#+[ \t]*$/, "");
+    out.push({ level: m[1].length, text: bnHeadingText(body), line: i });
+  }
+  return out;
+}
+
+// The heading in view for a given top line: the last one at or above it, or
+// -1 while the top sits above the first heading (title / frontmatter area).
+function bnActiveHeadingIndex(headings, topLine) {
+  let idx = -1;
+  for (let i = 0; i < headings.length; i++) {
+    if (headings[i].line > topLine) break;
+    idx = i;
+  }
+  return idx;
+}
+
+// ---- the per-view node --------------------------------------------------------
+// ONE element per pane, stored on the MarkdownView (view.__bnOutline) so the
+// CM6 driver, the preview sync and the toggle all share it; the plugin-level
+// Set is for unload sweeping and detached-node pruning.
+function bnOutlineEnsure(plugin, view) {
+  let node = view.__bnOutline;
+  if (node) {
+    if (node.root.isConnected) return node;
+    bnOutlineRemove(plugin, node); // the view re-created its content element
+  }
+  const host = view.containerEl;
+  if (!host || typeof host.createEl !== "function" || !host.isConnected) return null;
+  const zh = plugin.isZh();
+  const root = host.createEl("div", { cls: "bn-outline" });
+  const bar = root.createEl("div", { cls: "bn-outline-bar" });
+  const panel = root.createEl("div", { cls: "bn-outline-panel" });
+  const card = panel.createEl("div", { cls: "bn-outline-card" });
+  const head = card.createEl("div", { cls: "bn-outline-head" });
+  const title = head.createEl("span", { cls: "bn-outline-title", text: zh ? "大纲" : "Outline" });
+  const hide = head.createEl("button", {
+    cls: "bn-outline-hide clickable-icon",
+    attr: { type: "button", "aria-label": zh ? "对本笔记隐藏悬浮大纲" : "Hide the outline for this note" },
+  });
+  try {
+    obsidian.setIcon(hide, "eye-off");
+  } catch (e) {
+    hide.setText("✕");
+  }
+  const list = card.createEl("div", { cls: "bn-outline-list" });
+  node = view.__bnOutline = {
+    plugin,
+    view,
+    root,
+    bar,
+    panel,
+    list,
+    title,
+    hide,
+    headings: [],
+    active: -1,
+    mode: null, // "source" (CM6 driver) | "preview" | null (unbound, mid mode flip)
+    driver: null, // the live CM6 driver instance in the editor modes
+    scrollEl: null,
+    onScroll: null,
+    track: null,
+    openTimer: 0,
+    frame: 0,
+    ro: null,
+  };
+  // reading view: the top visible line comes from the preview itself
+  node.track = function () {
+    if (node.mode !== "preview" || !node.view.previewMode) return;
+    let top;
+    try {
+      top = node.view.previewMode.get();
+    } catch (e) {
+      return;
+    }
+    if (typeof top !== "number" || !isFinite(top)) return;
+    bnOutlineSetActive(node, bnActiveHeadingIndex(node.headings, Math.round(top)));
+  };
+  // scroll → active heading, one update per frame
+  node.onScroll = function () {
+    if (node.frame) return;
+    const win = node.root.win || node.root.ownerDocument.defaultView || window;
+    node.frame = win.requestAnimationFrame(() => {
+      node.frame = 0;
+      if (node.mode === "preview") node.track();
+      else if (node.driver) node.driver.track();
+    });
+  };
+  // hover = open; leave = close after a grace period (re-enter cancels it).
+  // mouseenter/leave follow the DOM tree, so moving from the bar into the
+  // panel (positioned outside the bar's box but a child of root) keeps it open.
+  // Touch has no hover (a tap only emulates enter, never leave), so on coarse
+  // pointers the bar's own click toggles and an item click folds the panel.
+  root.addEventListener("mouseenter", () => {
+    if (bnOutlineCoarse(node)) return;
+    bnOutlineOpen(node);
+  });
+  root.addEventListener("mouseleave", () => {
+    if (node.openTimer) clearTimeout(node.openTimer);
+    node.openTimer = setTimeout(() => {
+      node.openTimer = 0;
+      root.classList.remove("is-open");
+    }, 180);
+  });
+  // one delegated click handler: dashes and items carry __bnIdx; the eye-off
+  // button pins the outline off for this note
+  root.addEventListener("click", (ev) => {
+    const t = ev.target;
+    if (t === hide || (typeof hide.contains === "function" && hide.contains(t))) {
+      ev.stopPropagation();
+      void plugin.toggleOutlineForNote(view);
+      return;
+    }
+    const coarse = bnOutlineCoarse(node);
+    const idx = t && typeof t.__bnIdx === "number" ? t.__bnIdx : -1;
+    if (idx >= 0) {
+      bnOutlineGo(node, idx);
+      if (coarse) bnOutlineClose(node);
+      return;
+    }
+    if (coarse && t === node.bar) root.classList.toggle("is-open"); // tap on the bar itself
+  });
+  // pane resized (splitter drag, popout resize, mobile keyboard / toolbar):
+  // re-anchor, re-space and re-size — observe the view content, not the
+  // 18px root, so width changes (narrow panes, phones) are seen too
+  if (typeof ResizeObserver === "function") {
+    try {
+      node.ro = new ResizeObserver(() => bnOutlinePlace(node));
+      node.ro.observe(host);
+    } catch (e) {
+      node.ro = null;
+    }
+  }
+  plugin.__bnOutlineNodes.add(node);
+  return node;
+}
+
+function bnOutlineRender(node, headings) {
+  // Same heading list as last time → keep the DOM. This runs on every
+  // throttled re-parse while the user types (and again on the metadata
+  // pass); rebuilding 2N elements each time was pure churn. Callers
+  // re-track afterwards, so the active mark stays right.
+  let sig = "";
+  for (let i = 0; i < headings.length; i++)
+    sig += headings[i].level + ":" + headings[i].line + ":" + headings[i].text + "\n";
+  node.headings = headings;
+  if (node.sig === sig && node.bar.children.length === headings.length) return false;
+  node.sig = sig;
+  node.active = -1;
+  node.bar.empty();
+  node.list.empty();
+  for (let i = 0; i < headings.length; i++) {
+    const h = headings[i];
+    const dash = node.bar.createEl("div", { cls: "bn-outline-dash" });
+    dash.setAttribute("data-level", String(h.level));
+    dash.__bnIdx = i;
+    const item = node.list.createEl("div", { cls: "bn-outline-item", text: h.text || " " });
+    item.setAttribute("data-level", String(h.level));
+    item.__bnIdx = i;
+  }
+  node.title.setText((node.plugin.isZh() ? "大纲" : "Outline") + " · " + headings.length);
+  bnOutlineSetActive(node, -1);
+  bnOutlinePlace(node);
+  return true;
+}
+
+function bnOutlineSetActive(node, idx) {
+  if (node.active === idx) return;
+  const paint = (parent, i, on) => {
+    const el = parent.children[i];
+    if (el) el.classList[on ? "add" : "remove"]("is-active");
+  };
+  if (node.active >= 0) {
+    paint(node.bar, node.active, false);
+    paint(node.list, node.active, false);
+  }
+  node.active = idx;
+  if (idx >= 0) {
+    paint(node.bar, idx, true);
+    paint(node.list, idx, true);
+  }
+}
+
+// Scroll the active item into the list's viewport — manual rect math: the
+// native scrollIntoView also scrolls overflow:hidden ancestors such as the
+// leaf content, which would shift the whole pane.
+function bnOutlineRevealActive(node) {
+  if (node.active < 0) return;
+  const el = node.list.children[node.active];
+  if (!el) return;
+  const lr = node.list.getBoundingClientRect();
+  const er = el.getBoundingClientRect();
+  if (er.top < lr.top) node.list.scrollTop += er.top - lr.top - 6;
+  else if (er.bottom > lr.bottom) node.list.scrollTop += er.bottom - lr.bottom + 6;
+}
+
+// Anchor the bar inside the scrollbar and size the panel to the pane. The
+// node hangs off the view's containerEl = .workspace-leaf-content (Obsidian's
+// View creates .view-header and .view-content inside it; contentEl is the
+// .view-content), and that element is the positioned ancestor, so:
+//   top    = .view-content's offsetTop (the header) + 8px — the panel starts
+//            below the title bar, never over it;
+//   bottom = 8px, plus the height of the FLOATING status bar when Obsidian's
+//            default --status-bar-position: fixed parks it over this pane's
+//            bottom-right corner (Minimal only makes it static with
+//            .minimal-status-off) — otherwise it covers the panel's last rows;
+//   right  = scrollbar width + 6px (measured — native scrollbars vary by OS).
+// Card width follows the pane width (55%, 160–260px) so a narrow split or a
+// phone keeps text visible beside it; the dash gap shrinks when headings are
+// many.
+function bnOutlinePlace(node) {
+  const root = node.root;
+  const view = node.view;
+  const host = view.containerEl || view.contentEl; // .workspace-leaf-content
+  const se = node.scrollEl;
+  // every layout READ first, every style WRITE after — interleaving them
+  // would force a synchronous reflow per property (this runs on each re-render
+  // and on every ResizeObserver tick during a splitter drag)
+  let sbw = 0;
+  try {
+    if (se && se.isConnected) sbw = Math.max(0, (se.offsetWidth || 0) - (se.clientWidth || 0));
+  } catch (e) {
+    sbw = 0;
+  }
+  const content = view.contentEl || host; // .view-content — where the document starts
+  const top = content !== host && typeof content.offsetTop === "number" ? content.offsetTop : NaN;
+  const bottom = bnOutlineBottomInset(host);
+  const paneW = host && host.clientWidth ? host.clientWidth : 0;
+  const h = root.clientHeight || 0;
+  root.style.right = sbw + 6 + "px";
+  root.style.top = isFinite(top) ? top + 8 + "px" : "";
+  root.style.bottom = bottom + "px";
+  root.style.setProperty(
+    "--bn-outline-w",
+    paneW > 0 ? Math.max(160, Math.min(260, Math.round(paneW * 0.55))) + "px" : ""
+  );
+  const n = node.headings.length;
+  let gap = "";
+  if (n > 1 && h > 0) {
+    const avail = h - 12 - n * 2;
+    gap = Math.max(0, Math.min(3, Math.floor(avail / (n - 1)))) + "px";
+  }
+  root.style.setProperty("--bn-outline-gap", gap);
+}
+
+// Distance to keep between the panel's bottom and the pane's bottom edge: 8px,
+// or the floating status bar's height + 8px when it overlaps this pane.
+function bnOutlineBottomInset(host) {
+  let bottom = 8;
+  try {
+    const win = host.win || host.ownerDocument.defaultView;
+    const doc = win && win.document;
+    const sb = doc && typeof doc.querySelector === "function" ? doc.querySelector(".status-bar") : null;
+    if (sb && sb.isConnected !== false && typeof sb.getBoundingClientRect === "function") {
+      const pos = win.getComputedStyle(sb).position;
+      if (pos === "fixed" || pos === "absolute") {
+        const sr = sb.getBoundingClientRect();
+        const hr = host.getBoundingClientRect();
+        const overlapsX = sr.left < hr.right && sr.right > hr.left;
+        const reachesBottom = sr.top < hr.bottom && sr.bottom >= hr.bottom - 1;
+        if (sr.height > 0 && sr.width > 0 && overlapsX && reachesBottom)
+          bottom = Math.max(8, Math.round(hr.bottom - sr.top) + 8);
+      }
+    }
+  } catch (e) {
+    /* keep the default */
+  }
+  return bottom;
+}
+
+function bnOutlineBindScroll(node, el) {
+  if (!el || node.scrollEl === el) return;
+  bnOutlineUnbindScroll(node);
+  node.scrollEl = el;
+  el.addEventListener("scroll", node.onScroll, { passive: true });
+  // the scrollbar just became measurable — re-anchor now (render ran before
+  // any scroller was bound and measured right: 6px)
+  bnOutlinePlace(node);
+}
+
+function bnOutlineUnbindScroll(node) {
+  if (node.scrollEl && node.onScroll) {
+    try {
+      node.scrollEl.removeEventListener("scroll", node.onScroll);
+    } catch (e) {
+      /* already gone */
+    }
+  }
+  node.scrollEl = null;
+}
+
+function bnOutlineRemove(plugin, node) {
+  if (node.openTimer) {
+    clearTimeout(node.openTimer);
+    node.openTimer = 0;
+  }
+  if (node.frame) {
+    try {
+      const win = node.root.win || node.root.ownerDocument.defaultView || window;
+      win.cancelAnimationFrame(node.frame);
+    } catch (e) {
+      /* best-effort */
+    }
+    node.frame = 0;
+  }
+  if (node.ro) {
+    try {
+      node.ro.disconnect();
+    } catch (e) {
+      /* best-effort */
+    }
+    node.ro = null;
+  }
+  bnOutlineUnbindScroll(node);
+  if (node.driver && node.driver.node === node) node.driver.node = null;
+  try {
+    node.root.remove();
+  } catch (e) {
+    /* already gone */
+  }
+  try {
+    if (node.view && node.view.__bnOutline === node) delete node.view.__bnOutline;
+  } catch (e) {
+    /* best-effort */
+  }
+  if (plugin.__bnOutlineNodes) plugin.__bnOutlineNodes.delete(node);
+}
+
+function bnOutlineOpen(node) {
+  if (node.openTimer) {
+    clearTimeout(node.openTimer);
+    node.openTimer = 0;
+  }
+  node.root.classList.add("is-open");
+  bnOutlineRevealActive(node);
+}
+
+function bnOutlineClose(node) {
+  if (node.openTimer) {
+    clearTimeout(node.openTimer);
+    node.openTimer = 0;
+  }
+  node.root.classList.remove("is-open");
+}
+
+// Touch-style interaction? (phones / tablets: no hover, a tap only emulates
+// mouseenter). Read at event time so a hybrid device with a mouse attached
+// behaves as a desktop.
+function bnOutlineCoarse(node) {
+  try {
+    const win = node.root.win || node.root.ownerDocument.defaultView || window;
+    return !!(win && typeof win.matchMedia === "function" && win.matchMedia("(pointer: coarse)").matches);
+  } catch (e) {
+    return false;
+  }
+}
+
+function bnOutlineCloseAll(plugin) {
+  for (const node of Array.from(plugin.__bnOutlineNodes || [])) bnOutlineClose(node);
+}
+
+// Jump to heading idx. Reading view: previewMode.setEphemeralState({line}) —
+// the preview's own entry point for "open at line" (asar: it calls the
+// renderer's applyScrollDelayed, which retries once lazy sections rendered,
+// and highlights the target). MarkdownPreviewView has NO applyScroll in
+// current builds, and set() takes PIXELS — never feed it a line. Editor
+// modes: a CM6 scroll effect built from the editor's OWN EditorView class
+// (v.constructor), so the effect type is the one the app's view update
+// recognises regardless of which @codemirror/view copy require() returned;
+// the cursor is left where it is.
+function bnOutlineGo(node, idx) {
+  const h = node.headings[idx];
+  if (!h) return;
+  const view = node.view;
+  try {
+    if (node.mode === "preview" && view.previewMode) {
+      const pm = view.previewMode;
+      if (typeof pm.setEphemeralState === "function") pm.setEphemeralState({ line: h.line });
+      else if (typeof pm.applyScroll === "function") pm.applyScroll(h.line);
+      return;
+    }
+    const d = node.driver;
+    const v = d && d.view;
+    if (v && v.state && v.state.doc) {
+      const pos = v.state.doc.line(h.line + 1).from;
+      const EV =
+        v.constructor && typeof v.constructor.scrollIntoView === "function"
+          ? v.constructor
+          : CM6_VIEW && CM6_VIEW.EditorView;
+      if (EV && typeof EV.scrollIntoView === "function") {
+        try {
+          v.dispatch({ effects: EV.scrollIntoView(pos, { y: "start" }) });
+          return;
+        } catch (e) {
+          console.warn("[beautify] outline scroll effect failed, falling back:", e);
+        }
+      }
+    }
+    if (view.editor && typeof view.editor.scrollIntoView === "function") {
+      const p = { line: h.line, ch: 0 };
+      view.editor.scrollIntoView({ from: p, to: p }, true);
+    }
+  } catch (e) {
+    console.warn("[beautify] outline jump failed:", e);
+  }
+}
+
+// The markdown leaf whose view renders into contentEl (.view-content). NB the
+// View's containerEl is the .workspace-leaf-content (header + content);
+// contentEl is the .view-content the editor's DOM lives in.
+function bnLeafOfContent(plugin, contentEl) {
+  let leaves;
+  try {
+    leaves = plugin.app.workspace.getLeavesOfType("markdown");
+  } catch (e) {
+    return null;
+  }
+  for (const leaf of leaves || []) {
+    const v = leaf && leaf.view;
+    if (!(v instanceof obsidian.MarkdownView)) continue;
+    if (v.contentEl === contentEl) return leaf;
+    if (v.contentEl && typeof v.contentEl.contains === "function" && v.contentEl.contains(contentEl))
+      return leaf;
+    if (!v.contentEl && v.containerEl === contentEl) return leaf; // exotic hosts
+  }
+  return null;
+}
+
+// ---- CM6 driver: live preview / source mode ------------------------------------
+// One instance per editor. Mount = resolve the pane and note, decide whether
+// the outline applies (global switch, per-note override, minimum heading
+// count), own the node, bind the scroller and paint. Re-mounted (throttled)
+// on every document change so a renamed/added/removed heading shows up, and
+// whenever the plugin's refresh asks (settings / per-note toggles).
+function bnOutlineEditorExtension(plugin) {
+  if (!CM6_VIEW || !CM6_VIEW.ViewPlugin) return [];
+  const ViewPlugin = CM6_VIEW.ViewPlugin;
+  function OutlineDriver(view) {
+    this.view = view;
+    this.plugin = plugin;
+    this.node = null;
+    this.mv = null; // the MarkdownView owning this editor
+    this.file = null;
+    this.dead = false;
+    this.timer = 0;
+    this.frame = 0;
+    this.onScroll = null;
+    plugin.__bnOutlineDrivers.add(this);
+    if (!plugin.alive) {
+      this.dead = true;
+      plugin.__bnOutlineDrivers.delete(this);
+      return;
+    }
+    try {
+      this.mount();
+    } catch (e) {
+      console.error("[beautify] outline driver mount failed:", e);
+    }
+  }
+  OutlineDriver.prototype.mount = function () {
+    const view = this.view;
+    const p = this.plugin;
+    if (this.dead || !p.alive || !view || !view.dom || typeof view.dom.closest !== "function")
+      return false;
+    const contentEl = view.dom.closest(".view-content");
+    if (!contentEl) return false; // an editor outside a pane (embeds, modals)
+    const leaf = bnLeafOfContent(p, contentEl);
+    const mv = leaf ? leaf.view : null;
+    if (!(mv instanceof obsidian.MarkdownView)) return false;
+    this.mv = mv;
+    this.file = mv.file;
+    if (!p.outlineEnabledFor(this.file)) {
+      this.detach();
+      return false;
+    }
+    const headings = bnParseHeadings(view.state.doc.toString());
+    if (headings.length < p.outlineMinHeadings()) {
+      this.detach();
+      return false;
+    }
+    const node = bnOutlineEnsure(p, mv);
+    if (!node) return false;
+    this.node = node;
+    node.driver = this;
+    node.mode = "source";
+    if (!this.onScroll) this.onScroll = () => this.scheduleTrack();
+    bnOutlineRender(node, headings);
+    bnOutlineBindScroll(node, view.scrollDOM);
+    this.scheduleTrack();
+    return true;
+  };
+  // Drop this driver's claims. The node stays in place on purpose: a mode
+  // flip destroys the editor right before the preview sync adopts the node.
+  OutlineDriver.prototype.detach = function () {
+    if (!this.node) return;
+    if (this.node.driver === this) {
+      this.node.driver = null;
+      this.node.mode = null;
+    }
+    bnOutlineUnbindScroll(this.node);
+    this.node = null;
+  };
+  OutlineDriver.prototype.remount = function () {
+    if (this.dead) return;
+    const p = this.plugin;
+    const view = this.view;
+    const mv = this.mv;
+    const node = this.node;
+    // Fast path — the common case while typing and for settings/pin changes:
+    // the node is live and the editor is the same, so only the DATA may have
+    // changed. Re-parse, re-render (a no-op when the headings are identical)
+    // and keep the scroll binding instead of tearing the node down.
+    if (node && mv && view && view.state && view.state.doc && node.root.isConnected) {
+      try {
+        const file = mv.file;
+        const headings = p.outlineEnabledFor(file) ? bnParseHeadings(view.state.doc.toString()) : [];
+        if (headings.length >= p.outlineMinHeadings()) {
+          this.file = file;
+          node.driver = this;
+          node.mode = "source";
+          bnOutlineRender(node, headings);
+          bnOutlineBindScroll(node, view.scrollDOM); // no-op when already bound
+          this.scheduleTrack();
+          return;
+        }
+      } catch (e) {
+        console.error("[beautify] outline refresh failed:", e);
+      }
+    }
+    this.detach();
+    let ok = false;
+    try {
+      ok = this.mount();
+    } catch (e) {
+      console.error("[beautify] outline driver remount failed:", e);
+    }
+    // disabled for this note (or too few headings now): drop the stale node
+    if (!ok && mv && mv.__bnOutline && !mv.__bnOutline.driver)
+      bnOutlineRemove(p, mv.__bnOutline);
+  };
+  // Active-heading tracking runs on the next frame, never synchronously
+  // inside ViewPlugin.update: EditorView.lineBlockAtHeight calls
+  // readMeasured(), which THROWS "Reading the editor layout isn't allowed
+  // during an update" while the view is updating (verified in obsidian.asar).
+  // One frame of latency is invisible; one rAF per frame caps the work.
+  OutlineDriver.prototype.scheduleTrack = function () {
+    if (this.frame || this.dead || !this.node) return;
+    const v = this.view;
+    const win = (v && v.dom && v.dom.win) || (v && v.scrollDOM && v.scrollDOM.win) || window;
+    if (!win || typeof win.requestAnimationFrame !== "function") {
+      this.track();
+      return;
+    }
+    const self = this;
+    this.frame = win.requestAnimationFrame(() => {
+      self.frame = 0;
+      self.track();
+    });
+  };
+  // The heading in view = the one at the scroller's top edge. Height in the
+  // document = scrollTop minus the padding above the first line (CM6
+  // documentPadding) plus a small bias so a heading flush with the edge wins.
+  OutlineDriver.prototype.track = function () {
+    const node = this.node;
+    const v = this.view;
+    if (!node || this.dead || !v) return;
+    let top = -1;
+    try {
+      const sd = v.scrollDOM;
+      let hgt = sd ? sd.scrollTop : 0;
+      const pad = v.documentPadding;
+      if (pad && typeof pad.top === "number") hgt -= pad.top;
+      hgt += 8;
+      if (!(hgt > 0)) hgt = 0;
+      const block = v.lineBlockAtHeight(hgt);
+      top = v.state.doc.lineAt(block.from).number - 1;
+    } catch (e) {
+      try {
+        top = v.docLineAt(v.viewport.from).number - 1;
+      } catch (e2) {
+        return;
+      }
+    }
+    bnOutlineSetActive(node, bnActiveHeadingIndex(node.headings, top));
+  };
+  OutlineDriver.prototype.update = function (vu) {
+    if (this.dead || !vu) return;
+    // same editor, different note (Obsidian reuses the view for a new file)
+    if (this.mv && this.mv.file !== this.file) {
+      this.remount();
+      return;
+    }
+    if (vu.docChanged) this.schedule();
+    if (this.node) this.scheduleTrack();
+  };
+  OutlineDriver.prototype.schedule = function () {
+    if (this.timer) return;
+    const self = this;
+    this.timer = setTimeout(() => {
+      self.timer = 0;
+      self.remount();
+    }, 120);
+  };
+  OutlineDriver.prototype.destroy = function () {
+    if (this.dead) return;
+    this.dead = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = 0;
+    }
+    if (this.frame) {
+      try {
+        const v = this.view;
+        const win = (v && v.dom && v.dom.win) || window;
+        if (win && typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(this.frame);
+      } catch (e) {
+        /* best-effort */
+      }
+      this.frame = 0;
+    }
+    this.detach();
+    this.plugin.__bnOutlineDrivers.delete(this);
+  };
+  return ViewPlugin.fromClass(OutlineDriver, {
+    update: (d, vu) => d.update(vu),
+    destroy: (d) => d.destroy(),
+  });
+}
+
+// ---------------------------------------------------------------------------
 // §7 the host plugin
 // ---------------------------------------------------------------------------
 const HOST_DEFAULTS = {
@@ -3333,6 +4078,11 @@ const HOST_DEFAULTS = {
   enableViewMode: true,
   viewModeKey: "auto-view-mode",
   enableEmptyHomeDelete: true,
+  // §6b floating outline: global switch (default on — the collapsed bar is
+  // 18px over the right margin and any note can pin it off) + the minimum
+  // heading count a note needs before a bar appears at all
+  enableOutline: true,
+  outlineMinHeadings: 3,
 };
 const boolSlot = (slot, key) =>
   typeof slot[key] === "boolean" ? slot[key] : HOST_DEFAULTS[key];
@@ -3381,13 +4131,15 @@ class BeautifySettingsTab extends obsidian.PluginSettingTab {
       if (def.name) setting.setName(def.name);
       if (def.desc) setting.setDesc(def.desc);
       if (def.control) {
-        // { type: "toggle", key } — bound to plugin.settings
+        // { type: "toggle", key, after? } — bound to plugin.settings; `after`
+        // runs once the value landed (features that must react at once)
         setting.addToggle((toggle) =>
           toggle
             .setValue(!!this.plugin.settings[def.control.key])
             .onChange((value) => {
               this.plugin.settings[def.control.key] = value;
               void this.plugin.saveSettings();
+              if (typeof def.control.after === "function") def.control.after(value);
             })
         );
         continue;
@@ -3444,6 +4196,11 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     this.__viewModeApplied = new WeakMap(); // leaf -> last path handled
     this.__viewModePending = false; // a deferred re-scan is in flight (v2.8.2)
     this.__viewModeTimers = new Set(); // live timer ids, cleared on unload (v2.9.2)
+    // §6b floating outline
+    this.__bnOutlineNodes = new Set(); // live per-view nodes (div.bn-outline)
+    this.__bnOutlineDrivers = new Set(); // live CM6 driver instances
+    this.__bnOutlineOverrides = new Map(); // path -> { v, at }: just-written per-note values
+    this.__bnOutlineSyncPending = false; // a debounced preview sync is in flight
     this.t = (key) =>
       translate(
         resolveLanguage(this.language, (0, obsidian.getLanguage)()),
@@ -3558,6 +4315,10 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         typeof slot.viewModeKey === "string" && slot.viewModeKey.trim() !== ""
           ? slot.viewModeKey.trim()
           : HOST_DEFAULTS.viewModeKey,
+      enableOutline: boolSlot(slot, "enableOutline"),
+      outlineMinHeadings: BN_OUTLINE_MIN_OPTIONS.includes(slot.outlineMinHeadings)
+        ? slot.outlineMinHeadings
+        : HOST_DEFAULTS.outlineMinHeadings,
       enableEmptyHomeDelete: boolSlot(slot, "enableEmptyHomeDelete"),
       favorites: Array.isArray(slot.favorites)
         ? slot.favorites.filter((x) => typeof x === "string")
@@ -4028,6 +4789,41 @@ const BeautifyPlugin = class extends obsidian.Plugin {
                 _this.settings.viewModeKey = String(value || "").trim();
                 void _this.saveSettings();
               });
+          });
+        },
+      },
+      {
+        name: zh ? "悬浮大纲" : "Floating outline",
+        desc: zh
+          ? "在笔记右侧边缘显示一条窄竖条(每个标题一根短横线,按层级缩进),鼠标悬停展开为可点击的大纲面板:点击跳转到对应章节,自动高亮当前可见章节;不改变正文排版,鼠标移开即收起。阅读视图、实时预览、源码模式都可用。按笔记单独开关:笔记右上角 ⋯ 菜单的「悬浮大纲」项(✓ = 显示)、命令「切换当前笔记的悬浮大纲」或面板上的眼睛按钮,写入笔记属性 bn-outline。"
+          : "Show a thin bar on the right edge of notes (one dash per heading, indented by level) that expands on hover into a clickable outline: click to jump to a section, the section in view is highlighted. No layout change — the panel folds away when the mouse leaves. Works in Reading View, Live Preview and Source Mode. Per note: the editor's ⋯ menu item \"Floating outline\" (✓ = shown), the command \"Toggle floating outline for this note\", or the eye button in the panel — stored as the bn-outline property.",
+        control: {
+          type: "toggle",
+          key: "enableOutline",
+          after: function () {
+            _this.__bnOutlineRefresh();
+          },
+        },
+      },
+      {
+        name: zh ? "悬浮大纲的最少标题数" : "Minimum headings for the outline",
+        desc: zh
+          ? "标题少于这个数的笔记不显示悬浮大纲(短笔记不需要大纲)。"
+          : "Notes with fewer headings than this show no floating outline.",
+        render: function (setting) {
+          setting.addDropdown(function (dropdown) {
+            const dd = dropdown;
+            for (const n of BN_OUTLINE_MIN_OPTIONS) {
+              dd.addOption(String(n), n === 1 ? (zh ? "1(始终显示)" : "1 (always)") : String(n));
+            }
+            return dd.setValue(String(_this.outlineMinHeadings())).onChange(function (value) {
+              const n = parseInt(value, 10);
+              _this.settings.outlineMinHeadings = BN_OUTLINE_MIN_OPTIONS.includes(n)
+                ? n
+                : HOST_DEFAULTS.outlineMinHeadings;
+              void _this.saveSettings();
+              _this.__bnOutlineRefresh();
+            });
           });
         },
       },
@@ -4519,12 +5315,13 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
     if (!m) return false; // no frontmatter block → empty means exactly ""
     if (text.slice(m[0].length) !== "") return false; // any body after the block
-    // Only a frontmatter holding NOTHING but our view-mode key counts as empty;
-    // tags, aliases, other plugins' keys are real content → keep editing.
-    const keyRe = new RegExp(
-      "^\\s*" + key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*:",
-      "i"
-    );
+    // Only a frontmatter holding NOTHING but the plugin's own per-note keys
+    // (view-mode, §6b outline pin) counts as empty; tags, aliases, other
+    // plugins' keys are real content → keep editing.
+    const keys = [key, BN_OUTLINE_KEY]
+      .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("|");
+    const keyRe = new RegExp("^\\s*(?:" + keys + ")\\s*:", "i");
     return m[1].split(/\r?\n/).every((line) => line.trim() === "" || keyRe.test(line));
   }
   __onEmptyHomeDeleteKey(ev) {
@@ -4598,7 +5395,25 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         }
       }
     }
-    // Home-note management (新建子笔记 moved to the hover + button)
+    // New child note: the hover ＋ is the desktop way in; on touch there is no
+    // hover (and the ＋ is hidden on mobile, where a tap would stick it), so
+    // the long-press menu is the way in there. Same action as the ＋ button:
+    // a folder grows a child, a plain note is promoted into a page.
+    if ((isFolder && !isRoot) || isMd) {
+      if (!this.isSystemNote(file.path)) {
+        const target = file;
+        menu.addItem((item) =>
+          item
+            .setSection("branch-note")
+            .setTitle(this.t("newChild"))
+            .setIcon("plus")
+            .onClick(() => {
+              void this.create(target.path).catch((e) => this.report(e));
+            })
+        );
+      }
+    }
+    // Home-note management (the ＋ button / menu item above covers 新建子笔记)
     if (isFolder || isMd) {
       const folder = pageFolder(this.files, file.path);
       if (folder && homeOf(this.files, folder)) {
@@ -4664,14 +5479,16 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     // toggle (see persistToggledMode); the file right-click entries are gone.
     // v2.10.1: the three-dot view menu (source "more-options", leaf attached)
     // gains a "Source mode" item — the only mode the toggle can't reach.
-    if (isMd && source === "more-options" && this.settings.enableViewMode) {
-      const view =
-        leaf && leaf.view instanceof obsidian.MarkdownView && leaf.view.file?.path === file.path
+    const mdView =
+      isMd && source === "more-options" && leaf && leaf.view instanceof obsidian.MarkdownView
+        ? leaf.view.file?.path === file.path
           ? leaf.view
-          : null;
+          : null
+        : null;
+    if (mdView && this.settings.enableViewMode) {
       let inSource = false;
       try {
-        const s = view ? view.getState() : null;
+        const s = mdView.getState();
         inSource = !!s && s.mode === "source" && !!s.source;
       } catch (e) {
         /* no check mark then */
@@ -4681,7 +5498,36 @@ const BeautifyPlugin = class extends obsidian.Plugin {
           .setSection("beautify-view-mode")
           .setTitle((inSource ? "✓ " : "") + (zh ? "源码模式" : "Source mode"))
           .setIcon("code")
-          .onClick(() => void this.toggleNoteSourceMode(file, view, !inSource))
+          .onClick(() => void this.toggleNoteSourceMode(file, mdView, !inSource))
+      );
+    }
+    // §6b: the floating outline's per-note pin lives here too. Once a note is
+    // pinned off, its bar — and the eye button on it — is gone, so this item
+    // is the visible way back (besides the toggle command). Offered for every
+    // note regardless of the global switch: a note may pin itself on. The
+    // check mark = the outline is enabled for this note (pin or switch); a
+    // note with too few headings gets a hint instead of a silent no-show.
+    if (isMd && source === "more-options") {
+      const enabled = this.outlineEnabledFor(file);
+      let hint = "";
+      if (enabled) {
+        let count = -1;
+        try {
+          const hs = this.app.metadataCache.getFileCache(file)?.headings;
+          if (Array.isArray(hs)) count = hs.length;
+        } catch (e) {
+          count = -1;
+        }
+        const min = this.outlineMinHeadings();
+        if (count >= 0 && count < min)
+          hint = zh ? "(标题少于 " + min + " 个,未显示)" : " (fewer than " + min + " headings — not shown)";
+      }
+      menu.addItem((item) =>
+        item
+          .setSection("beautify-view-mode")
+          .setTitle((enabled ? "✓ " : "") + (zh ? "悬浮大纲" : "Floating outline") + hint)
+          .setIcon("list")
+          .onClick(() => void this.toggleOutlineForNote(mdView || file))
       );
     }
     // Per-folder sort mode on non-root folders
@@ -5014,6 +5860,226 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         );
       });
     }
+  }
+
+  // ---- §6b floating outline ------------------------------------------------------
+  // Per-note pin read: true / false from frontmatter `bn-outline`, undefined =
+  // no pin (follow the global switch). A value the toggle just wrote is
+  // served from memory for a few seconds — the metadata cache catches up
+  // with the vault write asynchronously, and a stale read would undo the
+  // toggle visually until some later refresh.
+  outlineNoteOverride(file) {
+    if (!(file instanceof obsidian.TFile)) return undefined;
+    const fresh = this.__bnOutlineOverrides && this.__bnOutlineOverrides.get(file.path);
+    if (fresh) {
+      if (Date.now() - fresh.at < 8000) return fresh.v;
+      this.__bnOutlineOverrides.delete(file.path);
+    }
+    let v;
+    try {
+      v = this.app.metadataCache.getFileCache(file)?.frontmatter?.[BN_OUTLINE_KEY];
+    } catch (e) {
+      return undefined;
+    }
+    if (typeof v === "boolean") return v;
+    if (v === "true") return true; // YAML-quoted booleans
+    if (v === "false") return false;
+    return undefined;
+  }
+  outlineEnabledFor(file) {
+    const o = this.outlineNoteOverride(file);
+    return o === undefined ? !!this.settings.enableOutline : o;
+  }
+  outlineMinHeadings() {
+    const n = this.settings.outlineMinHeadings;
+    return BN_OUTLINE_MIN_OPTIONS.includes(n) ? n : HOST_DEFAULTS.outlineMinHeadings;
+  }
+
+  // Preview sync (the reading view is driven here, editor modes by the CM6
+  // extension): adopt every markdown leaf in preview mode whose note earns
+  // an outline, drop the node when it no longer does, and prune nodes whose
+  // pane is gone. Debounced by the callers — layout / leaf / file events and
+  // the post-processor arrive in bursts.
+  __bnOutlineSync() {
+    if (!this.alive) return;
+    let leaves;
+    try {
+      leaves = this.app.workspace.getLeavesOfType("markdown");
+    } catch (e) {
+      return;
+    }
+    for (const leaf of leaves || []) {
+      const view = leaf && leaf.view;
+      if (!(view instanceof obsidian.MarkdownView)) continue;
+      let mode = null;
+      try {
+        mode = typeof view.getMode === "function" ? view.getMode() : null;
+      } catch (e) {
+        mode = null;
+      }
+      if (mode !== "preview") continue; // editor modes: the CM6 driver owns the node
+      const node = view.__bnOutline;
+      const enabled = this.outlineEnabledFor(view.file);
+      const min = this.outlineMinHeadings();
+      // Unchanged since the last pass (same text object, same pin, same
+      // minimum, scroll still bound) → skip the re-parse. This runs on every
+      // layout-change / active-leaf-change / post-processor burst, which in a
+      // busy session means many times per second across all preview panes.
+      if (
+        node &&
+        !node.driver &&
+        node.mode === "preview" &&
+        node.lastData === view.data &&
+        node.lastEnabled === enabled &&
+        node.lastMin === min &&
+        node.scrollEl &&
+        node.scrollEl.isConnected
+      )
+        continue;
+      let headings = [];
+      if (enabled && typeof view.data === "string") headings = bnParseHeadings(view.data);
+      if (headings.length < min) {
+        if (node) {
+          if (node.driver) node.driver.node = null; // an editor driver that never got destroy
+          bnOutlineRemove(this, node);
+        }
+        continue;
+      }
+      const n = bnOutlineEnsure(this, view);
+      if (!n) continue;
+      if (n.driver) {
+        // an editor driver that never got its destroy callback — take over
+        n.driver.node = null;
+        n.driver = null;
+      }
+      n.mode = "preview";
+      n.lastData = view.data;
+      n.lastEnabled = enabled;
+      n.lastMin = min;
+      bnOutlineRender(n, headings);
+      const scroller = view.containerEl.querySelector(".markdown-preview-view");
+      if (scroller) bnOutlineBindScroll(n, scroller);
+      n.track();
+    }
+    for (const node of Array.from(this.__bnOutlineNodes))
+      if (!node.root.isConnected) bnOutlineRemove(this, node);
+  }
+  __bnOutlineSchedule() {
+    if (!this.alive || this.__bnOutlineSyncPending) return;
+    this.__bnOutlineSyncPending = true;
+    // bare timer tracked through the view-mode timer set (cleared on unload):
+    // the runtime has no Component.registerTimeout
+    this.__viewModeTimer(() => {
+      this.__bnOutlineSyncPending = false;
+      if (this.alive) this.__bnOutlineSync();
+    }, 120);
+  }
+  // A file's metadata changed (hand-edited pin, external edit): re-evaluate
+  // the panes showing it — editor drivers through remount, previews via the
+  // sync.
+  // metadataCache "changed" fires for EVERY edited note; only a changed
+  // `bn-outline` pin concerns the outline (hand edit, sync), so compare the
+  // key's value with what was last seen for that path and bail otherwise.
+  __bnOutlineFileChanged(file, data, cache) {
+    if (!this.alive) return;
+    const path = file && file.path;
+    if (!path) return;
+    let v;
+    try {
+      v = cache && cache.frontmatter ? cache.frontmatter[BN_OUTLINE_KEY] : undefined;
+    } catch (e) {
+      v = undefined;
+    }
+    const key = typeof v + ":" + String(v);
+    const seen = this.__bnOutlineFmSeen || (this.__bnOutlineFmSeen = new Map());
+    if (seen.get(path) === key) return;
+    if (seen.size > 500) seen.clear();
+    seen.set(path, key);
+    if (this.__bnOutlineFileTimer) return;
+    this.__bnOutlineFileTimer = this.__viewModeTimer(() => {
+      this.__bnOutlineFileTimer = 0;
+      if (!this.alive) return;
+      for (const d of Array.from(this.__bnOutlineDrivers))
+        if (d.mv && d.mv.file && d.mv.file.path === path) d.remount();
+      this.__bnOutlineSync();
+    }, 300);
+  }
+  // Settings or per-note toggles changed: every live driver re-evaluates,
+  // then the preview sync.
+  __bnOutlineRefresh() {
+    if (!this.alive) return;
+    for (const d of Array.from(this.__bnOutlineDrivers)) {
+      try {
+        d.remount();
+      } catch (e) {
+        console.error("[beautify] outline refresh failed:", e);
+      }
+    }
+    this.__bnOutlineSync();
+  }
+  // Per-note pin: visible → bn-outline: false; hidden → clear the pin when
+  // the global switch is already on (follow it), else pin true. Applies at
+  // once to every pane showing the note. Accepts the MarkdownView (command,
+  // panel button) or the TFile itself (the view's three-dot menu).
+  async toggleOutlineForNote(view) {
+    const file = view instanceof obsidian.TFile ? view : view && view.file;
+    if (!(file instanceof obsidian.TFile)) return;
+    const zh = this.isZh();
+    const visible = this.outlineEnabledFor(file);
+    const globalOn = !!this.settings.enableOutline;
+    const key = BN_OUTLINE_KEY;
+    try {
+      await this.app.fileManager.processFrontMatter(file, (fm) => {
+        if (visible) fm[key] = false;
+        else if (globalOn) delete fm[key];
+        else fm[key] = true;
+      });
+    } catch (e) {
+      console.error("[beautify] failed to write the outline key:", e);
+      new obsidian.Notice(
+        zh
+          ? "Beautify:大纲设置写入失败,详见控制台"
+          : "Beautify: failed to write the outline setting — see the console",
+        6000
+      );
+      return;
+    }
+    this.__bnOutlineOverrides.set(file.path, {
+      v: visible ? false : globalOn ? undefined : true,
+      at: Date.now(),
+    });
+    new obsidian.Notice(
+      visible
+        ? zh
+          ? "Beautify:此笔记已隐藏悬浮大纲(右上角 ⋯ 菜单或命令「切换当前笔记的悬浮大纲」可恢复)"
+          : "Beautify: outline hidden for this note — the editor's ⋯ menu or the toggle command brings it back"
+        : zh
+          ? "Beautify:此笔记已显示悬浮大纲"
+          : "Beautify: outline shown for this note",
+      2500
+    );
+    this.__bnOutlineRefresh();
+  }
+  __bnOutlineUnload() {
+    for (const d of Array.from(this.__bnOutlineDrivers)) {
+      try {
+        d.destroy();
+      } catch (e) {
+        /* best-effort */
+      }
+    }
+    this.__bnOutlineDrivers.clear();
+    for (const node of Array.from(this.__bnOutlineNodes)) {
+      try {
+        bnOutlineRemove(this, node);
+      } catch (e) {
+        /* best-effort */
+      }
+    }
+    this.__bnOutlineNodes.clear();
+    this.__bnOutlineOverrides = new Map();
+    this.__bnOutlineSyncPending = false;
+    this.__bnOutlineFileTimer = 0;
   }
 
   // ---- absorbed Branch Note: explorer integration -----------------------------
@@ -5444,15 +6510,44 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     }
   }
   // One file changed: rescan it (cache-read once), then re-render (debounced).
+  // Index one note's task lines. The bulk loader (__taskIndexAll) awaits the
+  // silent path file by file; the vault-event path QUEUES instead — modify /
+  // create fire for every note a sync client writes, and reading + scanning
+  // thousands of files back-to-back used to monopolise the main thread. The
+  // queue keeps the newest file object per path, yields every 40 files and
+  // bumps the task version once per drain (allTasks() caches on that version).
   async __taskIndexFile(file, silent) {
     if (!this.settings.enableTasks) return;
     if (!(file instanceof obsidian.TFile) || !/\.md$/i.test(file.name)) return;
     if (this.isSystemNote(file.path)) return;
+    if (silent) {
+      await this.__taskIndexOne(file);
+      return;
+    }
+    if (!this.__taskIndexQueue) this.__taskIndexQueue = new Map();
+    this.__taskIndexQueue.set(file.path, file);
+    if (this.__taskIndexDraining) return;
+    this.__taskIndexDraining = true;
+    try {
+      let n = 0;
+      while (this.__taskIndexQueue.size && this.alive) {
+        const entry = this.__taskIndexQueue.entries().next().value;
+        this.__taskIndexQueue.delete(entry[0]);
+        await this.__taskIndexOne(entry[1]);
+        if (++n % 40 === 0) await new Promise((r) => setTimeout(r, 0));
+      }
+    } finally {
+      this.__taskIndexDraining = false;
+      if (this.alive) {
+        this.__bumpTaskVersion();
+        this.__scheduleTaskRefresh();
+      }
+    }
+  }
+  async __taskIndexOne(file) {
     try {
       const content = await this.app.vault.cachedRead(file);
       this.__taskIndex.set(file.path, scanTasks(content));
-      this.__bumpTaskVersion();
-      if (!silent) this.__scheduleTaskRefresh();
     } catch (e) {
       console.error("[beautify] failed to index tasks of " + file.path + ":", e);
     }
@@ -5475,6 +6570,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       await this.__taskIndexFile(f, true);
       if (i % 60 === 59) await new Promise((r) => setTimeout(r, 0));
     }
+    this.__bumpTaskVersion();
     this.__scheduleTaskRefresh();
   }
   onTaskFileDeleted(file) {
@@ -5630,7 +6726,10 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     }
     return null;
   }
-  __replaceLine(file, rawLine, newLine) {
+  // Returns once the line is rewritten (editor path: at once; disk path:
+  // when vault.process has written). It used to return BEFORE the disk write
+  // landed, so the caller's re-index could read the pre-edit text.
+  async __replaceLine(file, rawLine, newLine) {
     const editor = this.__editorForFile(file);
     if (editor) {
       for (let i = 0; i < editor.lineCount(); i++) {
@@ -5642,7 +6741,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       return false;
     }
     let done = false;
-    void this.app.vault.process(file, function (data) {
+    await this.app.vault.process(file, function (data) {
       const lines = data.split("\n");
       for (let j = 0; j < lines.length; j++) {
         if (lines[j] === rawLine) {
@@ -5657,7 +6756,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
   }
   async replaceTaskLine(file, rawLine, newLine) {
     try {
-      this.__replaceLine(file, rawLine, newLine);
+      await this.__replaceLine(file, rawLine, newLine);
       await this.__taskIndexFile(file);
       this.__scheduleTaskRefresh();
     } catch (e) {
@@ -6148,7 +7247,8 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       this.decorateAddButton(view, item);
       this.decorateItemIcon(view, item);
       this.decorateAlias(item);
-      if (isFolderItem) this.decorateCount(item);
+      // (folder badges come from updateCounts() below — it walks the same
+      // items, so doing them here too was a second pass per decorate)
     }
     try {
       this.updateCounts(view);
@@ -6629,21 +7729,31 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       /* best-effort */
     }
   }
-  async __adoptExternalConfig() {
+  async __adoptExternalConfig(fromDisk) {
+    // the vault "modify" path and the disk poll can both arrive for the same
+    // write — one adoption at a time; the loser keeps its baseline and sees
+    // the result as an echo on its next turn
+    if (this.__cfgAdopting) return false;
+    this.__cfgAdopting = true;
     try {
-      if (!this.alive) return;
+      if (!this.alive) return false;
       const cfg = this.config;
       const file = this.app.vault.getFileByPath(CONFIG_NOTE);
-      if (!(file instanceof obsidian.TFile)) return;
-      const raw = await this.app.vault.cachedRead(file);
+      if (!(file instanceof obsidian.TFile)) return false;
+      // the poll path (__startConfigWatch) reads the DISK: when Obsidian's
+      // watcher missed the sync client's write, cachedRead would still hand
+      // back the pre-sync text
+      const raw = fromDisk
+        ? await this.app.vault.adapter.read(CONFIG_NOTE)
+        : await this.app.vault.cachedRead(file);
       const parsed = parseJsonBlock(raw);
       if (!parsed || typeof parsed !== "object") {
         console.warn(
           "[beautify] config note changed on disk but has no valid json block; keeping in-memory state"
         );
-        return;
+        return false;
       }
-      if (cfg.lastWritten === raw) return; // echo of our own write
+      if (cfg.lastWritten === raw) return true; // echo of our own write
       // Slot-level merge: slots we mutated but haven't flushed win over the
       // external state; everything else is adopted wholesale.
       const dirtySlots = cfg.dirtySlots instanceof Set ? Array.from(cfg.dirtySlots) : [];
@@ -6682,9 +7792,59 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         this.refreshChildrenBlocks();
       }
       console.log("[beautify] adopted an external config note change (sync or hand edit)");
+      return true;
     } catch (e) {
       console.error("[beautify] failed to adopt external config change:", e);
+      return false;
+    } finally {
+      this.__cfgAdopting = false;
     }
+  }
+  // ---- config watch: sync clients that Obsidian's watcher does not report ---------
+  // vault "modify" is the primary trigger, but a sync client can replace
+  // Beautify.md in a way the watcher misses until the app restarts (reported
+  // with Fast Note Think across two PCs: the note synced, the explorer order
+  // only changed after an Obsidian restart). Cheap safety net: poll the
+  // file's mtime/size straight off the disk (adapter.stat — not the cache)
+  // every 10s and when the window regains focus, and run the SAME adoption
+  // when it moved. Own writes come back as echoes inside the adoption
+  // (lastWritten === raw), so they cost one read and change nothing.
+  __startConfigWatch() {
+    this.__cfgStat = null; // { mtime, size } last seen on disk
+    this.__cfgCheckBusy = false;
+    this.__cfgLastCheck = 0;
+    const check = async (force) => {
+      if (!this.alive || this.__cfgCheckBusy) return;
+      const now = Date.now();
+      if (!force && now - this.__cfgLastCheck < 2000) return; // burst guard
+      this.__cfgLastCheck = now;
+      this.__cfgCheckBusy = true;
+      try {
+        const st = await this.app.vault.adapter.stat(CONFIG_NOTE);
+        if (st && typeof st === "object" && typeof st.mtime === "number") {
+          const seen = this.__cfgStat;
+          if (seen && (seen.mtime !== st.mtime || seen.size !== st.size)) {
+            // false = parse failed or another adoption was in flight: keep the
+            // OLD baseline so the next poll retries
+            const ok = await this.__adoptExternalConfig(true);
+            if (ok !== false) this.__cfgStat = { mtime: st.mtime, size: st.size };
+          } else if (!seen) {
+            this.__cfgStat = { mtime: st.mtime, size: st.size };
+          }
+        }
+      } catch (e) {
+        /* best-effort */
+      } finally {
+        this.__cfgCheckBusy = false;
+      }
+    };
+    this.__cfgCheckNow = check;
+    void check(true); // prime the baseline
+    this.registerInterval(window.setInterval(() => void check(false), 10000));
+    this.registerDomEvent(window, "focus", () => void check(true));
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => void check(false))
+    );
   }
   // ---- v2.10.4 ②: skip auto icons for sync/rename create storms ----------------
   // remotely-save materialises a cross-machine rename as delete+create; the
@@ -6988,7 +8148,26 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       /* icon is decorative */
     }
   }
+  // Re-render every open bn-children block. Fires on EVERY vault create /
+  // delete / rename (three registrations), so a sync client writing thousands
+  // of files used to re-render all blocks thousands of times. Same shape as
+  // refresh(): the first two calls per second run at once (single user
+  // actions stay instant), everything else coalesces into one trailing run.
   refreshChildrenBlocks() {
+    if (!this.alive) return;
+    const now = Date.now();
+    if (now - (this.__childrenStamp || 0) > 1000) this.__childrenBurst = 0;
+    this.__childrenStamp = now;
+    this.__childrenBurst = (this.__childrenBurst || 0) + 1;
+    if (this.__childrenBurst <= 2) this.__refreshChildrenNow();
+    if (!this.__childrenTimer) {
+      this.__childrenTimer = setTimeout(() => {
+        this.__childrenTimer = null;
+        if (this.alive) this.__refreshChildrenNow();
+      }, 150);
+    }
+  }
+  __refreshChildrenNow() {
     const __t = Date.now();
     for (const [el, entry] of Array.from(this.childrenBlocks)) {
       if (!el || el.isConnected === false) {
@@ -7484,6 +8663,46 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     // view menu — all funnel into MarkdownView.toggleMode) also pins the
     // per-note mode; restored on unload with the other patches.
     this.__patchToggleMode();
+    // §6b floating outline: the editor modes are driven by the CM6 extension
+    // (one instance per editor); the reading view, the per-note pin and every
+    // "world changed" signal funnel into the debounced preview sync. The
+    // post-processor fires per rendered section — the reading view's signal.
+    this.registerEditorExtension(bnOutlineEditorExtension(this));
+    this.registerMarkdownPostProcessor(() => this.__bnOutlineSchedule());
+    this.registerEvent(
+      this.app.workspace.on("layout-change", () => this.__bnOutlineSchedule())
+    );
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => this.__bnOutlineSchedule())
+    );
+    this.registerEvent(this.app.workspace.on("file-open", () => this.__bnOutlineSchedule()));
+    this.registerEvent(
+      this.app.metadataCache.on("changed", (file, data, cache) =>
+        this.__bnOutlineFileChanged(file, data, cache)
+      )
+    );
+    this.registerDomEvent(
+      document,
+      "keydown",
+      (ev) => {
+        if (ev.key === "Escape") bnOutlineCloseAll(this);
+      },
+      true
+    );
+    this.commandLabels.push({
+      command: this.addCommand({
+        id: "toggle-outline",
+        name: this.t("toggleOutline"),
+        checkCallback: (checking) => {
+          const view = this.app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+          if (!(view instanceof obsidian.MarkdownView) || !(view.file instanceof obsidian.TFile))
+            return false;
+          if (!checking) void this.toggleOutlineForNote(view);
+          return true;
+        },
+      }),
+      key: "toggleOutline",
+    });
     // host path data (icons/favorites/…) must follow renames (v2.7.1)
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => this.migrateHostPathsOnRename(file, oldPath))
@@ -7493,6 +8712,9 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     // v2.10.4 ①: watch the config note so external changes (sync / hand
     // edits) are adopted instead of being clobbered by the next local write.
     this.registerEvent(this.app.vault.on("modify", (file) => this.__onConfigNoteModify(file)));
+    // ...plus the watcher-independent channel (sync clients the vault never
+    // reports): disk mtime poll + window focus → the same adoption
+    this.__startConfigWatch();
     this.registerEvent(this.app.vault.on("create", () => this.refreshChildrenBlocks()));
     this.registerEvent(this.app.vault.on("delete", () => this.refreshChildrenBlocks()));
     this.registerEvent(this.app.vault.on("rename", () => this.refreshChildrenBlocks()));
@@ -7577,7 +8799,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         const view = leaf.view;
         if (!view || !view.contentEl) continue;
         view.contentEl
-          .querySelectorAll(".bn-task-btn,.bn-item-icon")
+          .querySelectorAll(".bn-task-btn,.bn-item-icon,.bn-outline")
           .forEach(function (n) {
             if (typeof n.remove === "function") n.remove();
           });
@@ -7626,6 +8848,9 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     this.__removeTaskFloat();
     // v1.2.0: the breadcrumb hover menu lives in document.body — remove it
     this.__crumbMenuRemove();
+    // §6b: outline nodes (inside every markdown .view-content), their scroll
+    // listeners, observers and the live CM6 drivers
+    this.__bnOutlineUnload();
     // v1.1.0: drop the reading-view date-fields visibility class (any spans
     // already rendered become inert without the plugin's CSS once disabled)
     document.body.classList.remove("bn-show-task-dates");
@@ -7633,6 +8858,10 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     if (this.__taskRefreshTimer) {
       clearTimeout(this.__taskRefreshTimer);
       this.__taskRefreshTimer = null;
+    }
+    if (this.__childrenTimer) {
+      clearTimeout(this.__childrenTimer);
+      this.__childrenTimer = null;
     }
     try {
       await this.config.flush();

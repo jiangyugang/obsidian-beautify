@@ -842,14 +842,30 @@ input.task-list-item-checkbox {
 .bn-tv-trend-label { font-size: var(--font-smallest); color: var(--text-faint); }
 /* edit modal: wider, dates in a two-column grid */
 .modal.bn-task-modal { width: min(540px, 92vw); }
-.bn-task-modal-dates { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+.bn-task-modal-dates { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 16px; }
 @media (max-width: 500px) { .bn-task-modal-dates { grid-template-columns: 1fr; } }
 
 /* v2.5.1: one-line date rows in the edit modal — the input fills the control
-   area (the clear button that crowded it is gone; clear by deleting text) */
-.bn-task-modal-dates .setting-item { padding: 0.45em 0; flex-wrap: nowrap; }
-.bn-task-modal-dates .setting-item-control { margin: 0; flex: 1 1 auto; }
-.bn-task-modal-dates .setting-item-info { flex: 0 0 auto; }
+   area (the clear button that crowded it is gone; clear by deleting text).
+   Obsidian (app.css) styles modal setting items as a divided list —
+   `.modal:not(.mod-settings) .setting-item… { padding: 16px 0; border-top }`
+   with :first-child / :last-child specials — at specificity (0,5,0), above
+   the old (0,2,0) rule. Inside the grid the first cell is that :first-child,
+   so it lost its top padding while its row neighbour kept 16px: the two
+   cells of row 1 sat 16px apart. Pin every cell to one uniform box. */
+.modal.bn-task-modal .modal-content .bn-task-modal-dates .setting-item,
+.modal.bn-task-modal .modal-content .bn-task-modal-dates .setting-item:first-child,
+.modal.bn-task-modal .modal-content .bn-task-modal-dates .setting-item:last-child {
+	padding: 0.5em 0;
+	border-top: none;
+	margin-bottom: 0;
+	row-gap: 0;
+	align-items: center;
+	flex-wrap: nowrap;
+	background-color: transparent;
+}
+.modal.bn-task-modal .modal-content .bn-task-modal-dates .setting-item-control { margin: 0; flex: 1 1 auto; }
+.modal.bn-task-modal .modal-content .bn-task-modal-dates .setting-item-info { flex: 0 0 auto; }
 .bn-task-date-input { width: 100%; }
 
 /* v1.1.0: task inline date fields (➕ created ✅ done ❌ cancelled 🛫 start
@@ -891,3 +907,175 @@ body.bn-show-task-dates .bn-task-dates { display: inline; }
    min-width: 0 is what lets a flex child shrink below its content size */
 .bn-crumb-menu .bn-child-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bn-crumb-menu .bn-child-icon { flex-shrink: 0; }
+
+/* §6b floating outline: a thin bar on the right edge of every note, one dash
+   per heading (level-indented); hovering expands a clickable outline to its
+   left that overlays the text (no layout shift) and folds on mouse-leave.
+   The node is a child of the view's containerEl (.workspace-leaf-content,
+   next to .view-header and .view-content) and positions against it; right =
+   scrollbar width + 6px, top = .view-content's offsetTop (the header) + 8px,
+   bottom = 8px + the floating status bar's height when it overlaps the pane
+   — all measured in JS (native scrollbars vary by OS; themes differ in
+   header height; Obsidian's status bar floats by default).
+   Height is adaptive: the root spans from just below the header to just
+   above the bottom edge; a short list is centred at its natural height, a
+   long list grows to that full range and scrolls — no fixed px cap. */
+.bn-outline {
+	position: absolute;
+	right: 6px;
+	top: calc(var(--header-height, 40px) + 8px);
+	bottom: 8px;
+	z-index: 25;
+	display: flex;
+	align-items: center;
+	/* only the bar and the OPEN panel catch the mouse — the column itself
+	   must not block clicks on the text underneath */
+	pointer-events: none;
+}
+.bn-outline-bar {
+	pointer-events: auto;
+	display: flex;
+	flex-direction: column;
+	align-items: flex-end;
+	justify-content: center;
+	box-sizing: border-box;
+	width: 18px;
+	padding: 6px 0;
+	gap: var(--bn-outline-gap, 3px);
+	border-radius: 9px;
+	background: transparent;
+	opacity: 0.45;
+	cursor: pointer;
+	transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+.bn-outline:hover .bn-outline-bar,
+.bn-outline.is-open .bn-outline-bar {
+	opacity: 1;
+	background: var(--background-modifier-hover);
+}
+.workspace-leaf:not(.mod-active) .bn-outline-bar { opacity: 0.25; }
+.workspace-leaf:not(.mod-active) .bn-outline:hover .bn-outline-bar,
+.workspace-leaf:not(.mod-active) .bn-outline.is-open .bn-outline-bar { opacity: 1; }
+.bn-outline-dash {
+	flex-shrink: 0;
+	width: 10px;
+	height: 2px;
+	margin-right: 4px;
+	border-radius: 1px;
+	background: var(--text-faint);
+	transition: background-color 0.15s ease, width 0.15s ease;
+}
+.bn-outline-dash[data-level="1"] { width: 12px; background: var(--text-muted); }
+.bn-outline-dash[data-level="3"],
+.bn-outline-dash[data-level="4"],
+.bn-outline-dash[data-level="5"],
+.bn-outline-dash[data-level="6"] { width: 6px; }
+.bn-outline-dash.is-active { width: 14px; background: var(--interactive-accent); }
+/* the panel hangs to the LEFT of the bar, centred on it (top 50% +
+   translateY) and capped at the root's full height (max-height 100%); its
+   padding-right is the bridge that keeps hover continuity between bar and
+   card. Column flex: a short card keeps its natural height, a tall card
+   shrinks to the cap (flex-shrink + min-height: 0) and the list scrolls. */
+.bn-outline-panel {
+	position: absolute;
+	right: 100%;
+	top: 50%;
+	transform: translateY(-50%);
+	max-height: 100%;
+	display: flex;
+	flex-direction: column;
+	padding-right: 6px;
+	opacity: 0;
+	visibility: hidden;
+	pointer-events: none;
+	transition: opacity 0.12s ease, visibility 0.12s ease;
+}
+.bn-outline.is-open .bn-outline-panel {
+	opacity: 1;
+	visibility: visible;
+	pointer-events: auto;
+}
+.bn-outline-card {
+	display: flex;
+	flex-direction: column;
+	flex: 0 1 auto;
+	min-height: 0;
+	/* --bn-outline-w tracks the pane width (set in JS: 55%, 160–260px) */
+	width: min(var(--bn-outline-w, 260px), calc(100vw - 64px));
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 8px;
+	background: var(--background-primary);
+	box-shadow: var(--shadow-s);
+	font-family: var(--font-interface);
+	font-size: var(--font-ui-small);
+}
+.bn-outline-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-shrink: 0;
+	padding: 3px 4px 3px 10px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	color: var(--text-muted);
+}
+.bn-outline-title { font-weight: 600; }
+.bn-outline-hide {
+	width: 24px;
+	height: 24px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: var(--radius-s);
+	color: var(--text-muted);
+	cursor: pointer;
+}
+.bn-outline-hide:hover { color: var(--text-normal); background: var(--background-modifier-hover); }
+.bn-outline-list {
+	min-height: 0;
+	padding: 4px;
+	overflow-y: auto;
+	overflow-x: hidden;
+}
+.bn-outline-item {
+	padding: 3px 8px;
+	border-radius: 6px;
+	line-height: 1.4;
+	color: var(--text-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	cursor: pointer;
+}
+.bn-outline-item[data-level="1"] { font-weight: 600; color: var(--text-normal); }
+.bn-outline-item[data-level="2"] { padding-left: 18px; }
+.bn-outline-item[data-level="3"] { padding-left: 30px; }
+.bn-outline-item[data-level="4"] { padding-left: 42px; }
+.bn-outline-item[data-level="5"] { padding-left: 54px; }
+.bn-outline-item[data-level="6"] { padding-left: 66px; }
+.bn-outline-item:hover { color: var(--text-normal); background: var(--background-modifier-hover); }
+.bn-outline-item.is-active {
+	color: var(--text-normal);
+	background: var(--background-modifier-active-hover, var(--background-modifier-hover));
+}
+/* Touch (phones / tablets): no hover — the bar is a tap target (28px), the
+   rows are finger-sized, the card width comes from --bn-outline-w so a
+   narrow pane keeps text visible beside it. */
+@media (pointer: coarse) {
+	.bn-outline-bar { width: 28px; padding: 8px 0; opacity: 0.7; }
+	.bn-outline-dash { width: 14px; height: 3px; margin-right: 7px; }
+	.bn-outline-dash[data-level="1"] { width: 16px; }
+	.bn-outline-dash[data-level="3"],
+	.bn-outline-dash[data-level="4"],
+	.bn-outline-dash[data-level="5"],
+	.bn-outline-dash[data-level="6"] { width: 8px; }
+	.bn-outline-dash.is-active { width: 18px; }
+	.bn-outline-head { padding: 6px 6px 6px 12px; }
+	.bn-outline-hide { width: 32px; height: 32px; }
+	.bn-outline-list { padding: 6px; }
+	.bn-outline-item { padding: 7px 10px; font-size: var(--font-ui-medium); }
+	/* hover-only controls have no touch equivalent: the reading-view "turn
+	   into sub-page" pencil would stick after a tap and crowd the row (the
+	   explorer's hover ＋ is already hidden on mobile by the is-mobile rule) */
+	li.task-list-item:hover .bn-task-btn { display: none; }
+}
