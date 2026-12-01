@@ -97,13 +97,32 @@ function enqueueConfigFlush(cfg) {
       cfg.dirty = false;
       try {
         await cfg.write();
+        cfg.retryCount = 0;
       } catch (e) {
         cfg.dirty = true;
         throw e;
       }
     })
-    .catch((e) => console.error("[beautify] failed to persist plugin data:", e));
+    .catch((e) => {
+      console.error("[beautify] failed to persist plugin data:", e);
+      scheduleConfigRetry(cfg);
+    });
   return cfg.writeQueue;
+}
+// A failed write leaves `dirty` set and its slot in dirtySlots — and a slot
+// that stays dirty makes every later EXTERNAL adoption of that slot keep the
+// local copy instead of the synced one (the user saw this as "the order synced
+// across but the tree only changed after a plugin restart"). Retry with
+// backoff until the write lands; any new writeSlot resets the backoff.
+function scheduleConfigRetry(cfg) {
+  if (cfg.retryTimer || !cfg.dirty) return;
+  const delays = Array.isArray(cfg.retryDelays) ? cfg.retryDelays : [2000, 5000, 15000, 60000];
+  const n = cfg.retryCount || 0;
+  cfg.retryCount = n + 1;
+  cfg.retryTimer = setTimeout(() => {
+    cfg.retryTimer = null;
+    if (cfg.dirty) void enqueueConfigFlush(cfg);
+  }, delays[Math.min(n, delays.length - 1)]);
 }
 
 class ConfigNote {
@@ -291,6 +310,7 @@ class ConfigNote {
     if (!this.dirtySlots) this.dirtySlots = new Set();
     this.dirtySlots.add(key);
     this.dirty = true;
+    this.retryCount = 0; // a fresh write starts the retry backoff over
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
@@ -300,6 +320,10 @@ class ConfigNote {
   }
   async flush() {
     // Force any pending debounced write out now (quit / unload paths).
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -2095,6 +2119,7 @@ const I18N_EN = {
   selectText: "Select text",
   toggleHidden: "Toggle hidden files",
   toggleOutline: "Toggle floating outline for this note",
+  syncNow: "Sync now (Remotely Save)",
   setOrderRoot: "Set explorer order for vault root",
   clearOrderRoot: "Clear explorer order for vault root",
   moveUp: "Move up",
@@ -2134,6 +2159,7 @@ const I18N_ZH = {
   selectText: "选择全文",
   toggleHidden: "显示/隐藏被隐藏的文件",
   toggleOutline: "切换当前笔记的悬浮大纲",
+  syncNow: "立即同步(Remotely Save)",
   setOrderRoot: "设置库根目录排序",
   clearOrderRoot: "清除库根目录排序",
   moveUp: "上移",
@@ -3384,14 +3410,30 @@ function bnRenderCrumbMenu(plugin, menu, folderPath) {
 const BN_OUTLINE_KEY = "bn-outline";
 const BN_OUTLINE_MIN_OPTIONS = [1, 2, 3, 5];
 
-// Display text of a heading line: inline markup stripped (bold / highlight /
-// strike / code marks; links keep their text; comments and embeds dropped).
+// Display text of a heading line: inline markup stripped — bold / highlight /
+// strike / code marks; links keep their text; comments, embeds and HTML TAGS
+// dropped (a heading written as <span style="color:red">红</span>标题 renders
+// as "红标题" in the note, so the outline must not show the tag markup);
+// the common HTML entities decoded.
 function bnHeadingText(raw) {
   let s = String(raw || "");
   s = s.replace(/%%[\s\S]*?%%/g, " ").replace(/<!--[\s\S]*?-->/g, " ");
   s = s.replace(/!\[\[[^\]]*\]\]/g, " ").replace(/\[\[([^\]|]*\|)?([^\]]+)\]\]/g, "$2");
   s = s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
   s = s.replace(/\*\*|__|==|~~|`+/g, "");
+  // tags: "<" + letter … ">" — quoted attribute values may contain ">"
+  // (a bare "a < b" is not a tag and survives). <br> renders as a break, so it
+  // becomes a space; every other tag simply vanishes, as in the note itself.
+  s = s.replace(/<br\s*\/?>/gi, " ");
+  s = s.replace(/<\/?[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>/g, "");
+  s = s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"');
+  s = s.replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  const cp = (digits, radix) => {
+    const n = parseInt(digits, radix);
+    return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : null;
+  };
+  s = s.replace(/&#(\d+);/g, (m, n) => cp(n, 10) || m);
+  s = s.replace(/&#x([0-9a-fA-F]+);/g, (m, h) => cp(h, 16) || m);
   return s.replace(/\s+/g, " ").trim();
 }
 
@@ -4083,6 +4125,8 @@ const HOST_DEFAULTS = {
   // heading count a note needs before a bar appears at all
   enableOutline: true,
   outlineMinHeadings: 3,
+  // status bar button that triggers Remotely Save's own sync command
+  syncButton: true,
 };
 const boolSlot = (slot, key) =>
   typeof slot[key] === "boolean" ? slot[key] : HOST_DEFAULTS[key];
@@ -4319,6 +4363,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       outlineMinHeadings: BN_OUTLINE_MIN_OPTIONS.includes(slot.outlineMinHeadings)
         ? slot.outlineMinHeadings
         : HOST_DEFAULTS.outlineMinHeadings,
+      syncButton: boolSlot(slot, "syncButton"),
       enableEmptyHomeDelete: boolSlot(slot, "enableEmptyHomeDelete"),
       favorites: Array.isArray(slot.favorites)
         ? slot.favorites.filter((x) => typeof x === "string")
@@ -4537,6 +4582,19 @@ const BeautifyPlugin = class extends obsidian.Plugin {
                 if (_this.settingsTab) _this.settingsTab.redraw();
               });
           });
+        },
+      },
+      {
+        name: zh ? "状态栏同步按钮(Remotely Save)" : "Status bar sync button (Remotely Save)",
+        desc: zh
+          ? "在窗口右下角的状态栏放一个刷新按钮,点击立即运行 Remotely Save 同步,同步进行中图标旋转;需安装并启用 Remotely Save。手机端没有状态栏,可把命令「立即同步(Remotely Save)」加到工具栏。"
+          : "Put a refresh button in the bottom-right status bar that runs Remotely Save's sync at once; the icon spins while a sync is in progress. Needs Remotely Save installed and enabled. Phones have no status bar — add the command \"Sync now (Remotely Save)\" to the toolbar instead.",
+        control: {
+          type: "toggle",
+          key: "syncButton",
+          after: function () {
+            _this.__syncButtonUpdate();
+          },
         },
       },
       { heading: zh ? "页面与子笔记" : "Pages & child notes" },
@@ -4932,6 +4990,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     for (const entry of this.commandLabels) {
       entry.command.name = this.manifest.name + ": " + this.t(entry.key);
     }
+    this.__syncButtonUpdate(); // refresh the status bar tooltip
     for (const leaf of this.app.workspace.getLeavesOfType(HOME_VIEW)) {
       if (leaf.view instanceof HomeView) leaf.view.updateLanguage();
     }
@@ -6080,6 +6139,128 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     this.__bnOutlineOverrides = new Map();
     this.__bnOutlineSyncPending = false;
     this.__bnOutlineFileTimer = 0;
+  }
+
+  // ---- Remotely Save trigger: status bar button + command -----------------------
+  // The stock cloud in the status bar belongs to Obsidian's own Sync core plugin
+  // (nothing can rewire it; turn that core plugin off to remove it), and
+  // Remotely Save's own status bar item only DISPLAYS state. This adds a
+  // clickable refresh icon that runs Remotely Save's `start-sync` command
+  // through the public command registry — the other plugin is otherwise only
+  // read, for its `isSyncing` flag that drives the spinner.
+  __remoteSyncPlugin() {
+    try {
+      const plugins = this.app.plugins && this.app.plugins.plugins;
+      return plugins && plugins["remotely-save"] ? plugins["remotely-save"] : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  __remoteSyncAvailable() {
+    if (this.__remoteSyncPlugin()) return true;
+    try {
+      return !!(this.app.commands && this.app.commands.commands && this.app.commands.commands["remotely-save:start-sync"]);
+    } catch (e) {
+      return false;
+    }
+  }
+  // Runs Remotely Save's sync; returns whether the command was found.
+  runRemoteSync() {
+    let ok = false;
+    try {
+      ok = !!this.app.commands.executeCommandById("remotely-save:start-sync");
+    } catch (e) {
+      ok = false;
+    }
+    if (!ok) {
+      new obsidian.Notice(
+        this.isZh()
+          ? "Beautify:未找到 Remotely Save 的同步命令,请确认已安装并启用 Remotely Save"
+          : "Beautify: Remotely Save's sync command was not found — is the plugin installed and enabled?",
+        6000
+      );
+      return false;
+    }
+    this.__syncWatchStart();
+    return true;
+  }
+  // Spin the status bar icon while Remotely Save reports a sync in progress:
+  // polls isSyncing every 500ms; stops once a seen sync ends, when none
+  // started within 15s, or after 3 minutes at most.
+  __syncWatchStart() {
+    this.__syncWatchStop();
+    const w = (this.__syncWatch = { started: Date.now(), seen: false, timer: 0 });
+    const tick = () => {
+      if (this.__syncWatch !== w || !this.alive) return;
+      const rs = this.__remoteSyncPlugin();
+      const busy = !!(rs && rs.isSyncing);
+      if (busy) w.seen = true;
+      const elapsed = Date.now() - w.started;
+      if ((w.seen && !busy) || (!w.seen && !busy && elapsed > 15000) || elapsed > 180000) {
+        this.__syncWatchStop();
+        return;
+      }
+      this.__syncPaint(busy);
+      w.timer = setTimeout(tick, 500);
+    };
+    this.__syncPaint(true); // optimistic until the first poll
+    w.timer = setTimeout(tick, 500);
+  }
+  __syncWatchStop() {
+    const w = this.__syncWatch;
+    if (w && w.timer) clearTimeout(w.timer);
+    this.__syncWatch = null;
+    this.__syncPaint(false);
+  }
+  __syncPaint(busy) {
+    const btn = this.__syncBtn;
+    if (btn) btn.classList.toggle("bn-syncing", !!busy);
+  }
+  __syncButtonUpdate() {
+    if (!this.alive) return;
+    const mobile = !!(obsidian.Platform && obsidian.Platform.isMobile);
+    const want = !!this.settings.syncButton && !mobile && this.__remoteSyncAvailable();
+    let item = this.__syncBarItem;
+    if (item && item.isConnected === false) {
+      item = this.__syncBarItem = null;
+      this.__syncBtn = null;
+    }
+    if (want && !item) {
+      try {
+        const el = this.addStatusBarItem();
+        el.classList.add("bn-sync-item");
+        const btn = el.createEl("span", { cls: "status-bar-item-icon bn-sync-btn" });
+        btn.setAttribute("data-tooltip-position", "top");
+        btn.addEventListener("click", () => this.runRemoteSync());
+        try {
+          obsidian.setIcon(btn, "refresh-cw");
+        } catch (e) {
+          btn.setText("↻");
+        }
+        this.__syncBarItem = el;
+        this.__syncBtn = btn;
+      } catch (e) {
+        console.error("[beautify] failed to add the sync status bar item:", e);
+        return;
+      }
+    } else if (!want && item) {
+      try {
+        item.remove();
+      } catch (e) {
+        /* already gone */
+      }
+      this.__syncBarItem = null;
+      this.__syncBtn = null;
+      this.__syncWatchStop();
+    }
+    const btn = this.__syncBtn;
+    if (btn) {
+      const label = this.t("syncNow");
+      if (btn.__bnLabel !== label) {
+        btn.__bnLabel = label;
+        btn.setAttribute("aria-label", label);
+      }
+    }
   }
 
   // ---- absorbed Branch Note: explorer integration -----------------------------
@@ -7761,6 +7942,11 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       const hostChanged = JSON.stringify(parsed.host) !== JSON.stringify(cfg.data.host);
       const orderChanged =
         JSON.stringify(parsed.orderEditor) !== JSON.stringify(cfg.data.orderEditor);
+      console.log(
+        "[beautify] config note changed on disk (" + (fromDisk ? "disk poll" : "vault modify") + "): " +
+          "settings " + (hostChanged ? "changed" : "same") + ", order/icons " + (orderChanged ? "changed" : "same") +
+          (dirtySlots.length ? ", local unflushed slots kept for now: " + dirtySlots.join(", ") : "")
+      );
       cfg.data = parsed;
       cfg.lastWritten = null; // memory and disk differ until the merged flush lands
       if (dirtySlots.length) {
@@ -7771,12 +7957,18 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       if (
         orderChanged &&
         this.order &&
+        this.order.store &&
+        typeof this.order.store.load === "function" &&
         parsed.orderEditor &&
         parsed.orderEditor.index &&
         typeof parsed.orderEditor.index === "object"
       ) {
         try {
-          await this.order.load(); // steady-shape reload only (guarded above)
+          // the STORE reads the slot (OrderCore itself has no load — calling
+          // this.order.load() threw on every adoption since the feature
+          // existed, which is why a synced order only showed up after a
+          // plugin restart)
+          await this.order.store.load();
           // complete a v2→v3 conversion that arrived from outside, same as
           // onload does: rebind the host slot so its legacy flat icons leave
           if (this.order.store && this.order.store.migratedToTree) {
@@ -7785,8 +7977,16 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         } catch (e) {
           console.error("[beautify] failed to reload order data after external change:", e);
         }
+      } else if (orderChanged) {
+        console.warn("[beautify] order slot changed on disk but could not be reloaded", {
+          hasOrderCore: !!this.order,
+          slot: parsed.orderEditor,
+        });
       }
       if (hostChanged || orderChanged) {
+        // every explorer view re-sorts (order.refresh covers views this.views
+        // has not wrapped yet), then icons/counts/quick access re-decorate
+        if (this.order && typeof this.order.refresh === "function") this.order.refresh();
         this.refresh();
         this.refreshCounts();
         this.refreshChildrenBlocks();
@@ -7845,6 +8045,47 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     this.registerEvent(
       this.app.workspace.on("active-leaf-change", () => void check(false))
     );
+  }
+  // Manual escape hatch: re-read Beautify.md from the DISK and apply it now
+  // (order, icons, hide rules, settings). DISK WINS: a local write that has
+  // not been flushed yet is dropped rather than merged, because the person
+  // pressing this wants what the sync delivered. For when a sync client
+  // delivered the note and the automatic adoption did not show up — instead
+  // of restarting the plugin.
+  async __reloadConfigFromDisk() {
+    const zh = this.isZh();
+    try {
+      // an adoption in flight (modify path / poll): let it finish first
+      for (let i = 0; i < 10 && this.__cfgAdopting; i++) await new Promise((r) => setTimeout(r, 200));
+      const cfg = this.config;
+      cfg.lastWritten = null; // ignore the echo check this once
+      cfg.dirty = false; // unflushed local slots no longer win over the disk copy
+      if (cfg.dirtySlots) cfg.dirtySlots.clear();
+      if (cfg.flushTimer) {
+        clearTimeout(cfg.flushTimer);
+        cfg.flushTimer = null;
+      }
+      const ok = await this.__adoptExternalConfig(true);
+      if (ok === false) {
+        new obsidian.Notice(
+          zh ? "Beautify:磁盘上的 Beautify.md 不存在或无法解析" : "Beautify: Beautify.md on disk is missing or unreadable",
+          5000
+        );
+        return false;
+      }
+      // re-sort and re-decorate even when the slot compare said "unchanged"
+      if (this.order && typeof this.order.refresh === "function") this.order.refresh();
+      this.refresh();
+      this.refreshChildrenBlocks();
+      new obsidian.Notice(
+        zh ? "Beautify:已按磁盘上的 Beautify.md 重新加载排序、图标与设置" : "Beautify: reloaded order, icons and settings from Beautify.md on disk",
+        3000
+      );
+      return true;
+    } catch (e) {
+      console.error("[beautify] failed to reload the config note:", e);
+      return false;
+    }
   }
   // ---- v2.10.4 ②: skip auto icons for sync/rename create storms ----------------
   // remotely-save materialises a cross-machine rename as delete+create; the
@@ -8703,6 +8944,28 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       }),
       key: "toggleOutline",
     });
+    // Remotely Save trigger: the command works everywhere (phones: add it to
+    // the toolbar); the status bar button is desktop-only
+    this.commandLabels.push({
+      command: this.addCommand({
+        id: "sync-now",
+        name: this.t("syncNow"),
+        callback: () => {
+          this.runRemoteSync();
+        },
+      }),
+      key: "syncNow",
+    });
+    // Manual "disk wins" reload of Beautify.md — the escape hatch when a
+    // sync client delivered the note and the automatic adoption did not show
+    this.addCommand({
+      id: "reload-config",
+      name: this.isZh() ? "重新读取 Beautify.md(以磁盘为准)" : "Reload Beautify.md from disk",
+      callback: () => {
+        void this.__reloadConfigFromDisk();
+      },
+    });
+    this.__syncButtonUpdate();
     // host path data (icons/favorites/…) must follow renames (v2.7.1)
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => this.migrateHostPathsOnRename(file, oldPath))
@@ -8851,6 +9114,9 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     // §6b: outline nodes (inside every markdown .view-content), their scroll
     // listeners, observers and the live CM6 drivers
     this.__bnOutlineUnload();
+    // Remotely Save trigger: stop the spinner poll (the status bar item is
+    // removed by Obsidian's own status-bar registration cleanup)
+    this.__syncWatchStop();
     // v1.1.0: drop the reading-view date-fields visibility class (any spans
     // already rendered become inert without the plugin's CSS once disabled)
     document.body.classList.remove("bn-show-task-dates");

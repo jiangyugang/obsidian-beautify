@@ -1079,3 +1079,11 @@ body.bn-show-task-dates .bn-task-dates { display: inline; }
 	   explorer's hover ＋ is already hidden on mobile by the is-mobile rule) */
 	li.task-list-item:hover .bn-task-btn { display: none; }
 }
+
+/* Remotely Save trigger: a refresh icon in the bottom status bar that runs
+   remotely-save:start-sync; .bn-syncing spins it while the other plugin
+   reports isSyncing. The stock Obsidian Sync cloud next to it belongs to the
+   core Sync plugin — turn that core plugin off if it is not wanted. */
+.bn-sync-btn { cursor: pointer; }
+.bn-sync-btn.bn-syncing svg { animation: bn-sync-spin 1s linear infinite; }
+@keyframes bn-sync-spin { to { transform: rotate(360deg); } }
