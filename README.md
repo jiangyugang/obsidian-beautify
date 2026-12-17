@@ -91,7 +91,7 @@ Or install [BRAT](https://github.com/TfTHacker/obsidian42-brat) and add `jiangyu
 
 #### Sync & mobile
 
-- All settings live in `Beautify.md` at the vault root. When a sync tool brings a newer copy — even if Obsidian never reports the write — Beautify checks the file's timestamp every 10 seconds and whenever the window regains focus, and adopts it at once: order, icons and hide rules refresh without a restart. Should the tree ever lag behind what the sync delivered, run **Beautify: Reload Beautify.md from disk** — it applies the on-disk note immediately.
+- All settings live in `Beautify.md` at the vault root. When a sync tool brings a newer copy — even if Obsidian never reports the write — Beautify checks the file's timestamp every 10 seconds and whenever the window regains focus, and adopts it at once: order, icons and hide rules refresh without a restart. Should the tree ever lag behind what the sync delivered, run **Beautify: Reload Beautify.md from disk** — it applies the on-disk note immediately. A local change is never written over a copy that has not been adopted yet. On a device where `Beautify.md` is still missing or only half delivered, Beautify runs on defaults and leaves the file alone until the real note arrives — a note created from defaults would be the newest copy and win the sync.
 - **Sync button for Remotely Save.** With [Remotely Save](https://github.com/remotely-save/remotely-save) installed, a refresh button in the status bar runs its sync at once and spins while the sync runs (Settings → General). On phones, add the command **Sync now (Remotely Save)** to the toolbar. The cloud Obsidian puts in the status bar by itself belongs to the core *Sync* plugin — turn that core plugin off if you don't use Obsidian Sync.
 - The plugin runs on **iOS and Android**. Folder pages, ordering (the **Set order** dialog has per-row ▲ ▼ ⤒ ⤓ buttons; the long-press menu's move items appear once **Move menu items** is on under Settings → Sorting), icons, hide rules, new child notes (long-press menu), view modes, tasks and the tap-to-open outline all work. The edit dialog's **Priority** dropdown assigns a matrix quadrant without dragging. Features that depend on hovering — the task hover bar and the breadcrumb children menu — simply stay inactive on touch.
 
@@ -120,7 +120,7 @@ Everything migrates on first launch — no manual steps:
 
 ### Under the hood
 
-Readable native code throughout, no bundled minified libraries. The task model follows [obsidian-tasks](https://github.com/obsidian-tasks-group/obsidian-tasks). Every setting is a slot in the ` ```json ` block of `Beautify.md`; the order slot is a document tree whose `children` mirror the vault, nodes may carry an `icon`, and `order: true` marks a folder whose children are in a saved manual order. Startup runs a self-check that stays silent when healthy and warns only when something is wrong.
+Readable native code throughout, no bundled minified libraries. The task model follows [obsidian-tasks](https://github.com/obsidian-tasks-group/obsidian-tasks). Every setting is a slot in the ` ```json ` block of `Beautify.md`; the order slot is a document tree whose `children` mirror the vault, nodes may carry an `icon`, and `order: true` marks a folder whose children are in a saved manual order. Startup runs a self-check that stays silent when healthy, and warns only once a fault has persisted for about half a minute — a slow launch is not a fault.
 
 ---
 
@@ -207,7 +207,7 @@ Readable native code throughout, no bundled minified libraries. The task model f
 
 #### 同步与手机
 
-- 全部设置都在库根目录的 `Beautify.md` 里。同步工具带来新副本时——即使 Obsidian 没有报告这次写入——插件每 10 秒以及窗口获得焦点时核对文件时间戳,变化即自动采纳:顺序、图标、隐藏规则立即生效,无需重启。万一文件列表还是没跟上同步来的内容,运行「Beautify: 重新读取 Beautify.md(以磁盘为准)」立即按磁盘内容刷新。
+- 全部设置都在库根目录的 `Beautify.md` 里。同步工具带来新副本时——即使 Obsidian 没有报告这次写入——插件每 10 秒以及窗口获得焦点时核对文件时间戳,变化即自动采纳:顺序、图标、隐藏规则立即生效,无需重启。万一文件列表还是没跟上同步来的内容,运行「Beautify: 重新读取 Beautify.md(以磁盘为准)」立即按磁盘内容刷新。本地改动永远不会覆盖一份尚未采纳的副本;`Beautify.md` 还没同步到或只到了一半的设备上,插件按默认设置运行,不创建也不改动该文件,等真正的配置到达后再采纳——用默认值建出的笔记会比真配置新,会在同步中胜出。
 - **Remotely Save 同步按钮。** 安装了 [Remotely Save](https://github.com/remotely-save/remotely-save) 时,状态栏有一个刷新按钮,点击立即同步,同步进行中图标旋转(设置 → 通用)。手机端把命令「立即同步(Remotely Save)」加到工具栏即可。Obsidian 自己放在状态栏的那个云朵属于核心插件 Sync,不用官方同步的话把它关掉即可。
 - 支持 **iOS / Android**。目录页面、排序(**设置排序**弹窗每行有 ▲ ▼ ⤒ ⤓ 按钮;长按菜单里的移动项需在 设置 → 排序 打开「移动菜单项」)、图标、隐藏规则、新建子笔记(长按菜单)、视图模式、任务、点按式悬浮大纲都可用;编辑弹窗的「优先级」下拉可以在不拖拽的情况下分配四象限。依赖悬停的功能——任务行工具条、面包屑子文档菜单——在触控上不触发。
 
@@ -236,7 +236,7 @@ Readable native code throughout, no bundled minified libraries. The task model f
 
 ### 技术说明
 
-全部为可读的原生代码,不内嵌任何压缩产物;任务模型参考 [obsidian-tasks](https://github.com/obsidian-tasks-group/obsidian-tasks)。所有设置分槽存放在 `Beautify.md` 的 ` ```json ` 块里;排序槽是一棵与库结构同形的文档树,`children` 即目录结构,节点可带 `icon`,`order: true` 表示该目录的子项顺序是保存的手动排序。启动带自诊断:健康时静默,异常时才提醒。
+全部为可读的原生代码,不内嵌任何压缩产物;任务模型参考 [obsidian-tasks](https://github.com/obsidian-tasks-group/obsidian-tasks)。所有设置分槽存放在 `Beautify.md` 的 ` ```json ` 块里;排序槽是一棵与库结构同形的文档树,`children` 即目录结构,节点可带 `icon`,`order: true` 表示该目录的子项顺序是保存的手动排序。启动带自诊断:健康时静默,异常持续约半分钟才提醒——启动慢不算异常。
 
 ---
 

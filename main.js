@@ -96,7 +96,15 @@ function enqueueConfigFlush(cfg) {
       if (!cfg.dirty) return;
       cfg.dirty = false;
       try {
-        await cfg.write();
+        const ok = await cfg.write();
+        if (ok === false) {
+          // The disk copy is somebody else's and could not be adopted yet
+          // (still unreadable / another adoption in flight): nothing was
+          // written, so the slots stay dirty and a backoff retry follows.
+          cfg.dirty = true;
+          scheduleConfigRetry(cfg);
+          return;
+        }
         cfg.retryCount = 0;
       } catch (e) {
         cfg.dirty = true;
@@ -136,6 +144,16 @@ class ConfigNote {
     // the vault "modify" handler).
     this.dirtySlots = new Set();
     this.lastWritten = null;
+    // A write() is in flight (the quit hook must wait for it — cutting it off
+    // would leave a half-written note), and the two boot states in which the
+    // memory has NO disk copy behind it (see load()).
+    this.writing = false;
+    this.missingAtBoot = false;
+    this.unreadable = false;
+    // When a disk copy that is neither ours nor adoptable was first seen
+    // (see __mayWriteOver).
+    this.unreadableSince = 0;
+    this.unreadableLen = -1;
   }
   async load() {
     const raw = await this.#readNote(CONFIG_NOTE);
@@ -143,8 +161,19 @@ class ConfigNote {
       const parsed = parseJsonBlock(raw);
       if (parsed && typeof parsed === "object") {
         this.data = parsed;
+        this.lastWritten = raw; // the disk text this memory mirrors
         return;
       }
+      // The note is here but carries no readable json block — empty or cut
+      // short by a sync client / a failed download, or damaged by a hand
+      // edit. It may still hold the only copy of the settings, so nothing is
+      // written over it and no legacy data is put in its place (that used to
+      // replace it with the years-old data.json). The plugin runs on
+      // defaults until the note reads back: the vault modify / disk poll
+      // adoption takes it in and clears the flag.
+      this.unreadable = true;
+      this.data = {};
+      return;
     }
     // Upgrade: re-materialise a config note left under a previous plugin name.
     for (const legacy of LEGACY_CONFIG_NOTES) {
@@ -154,7 +183,7 @@ class ConfigNote {
       if (legacyParsed && typeof legacyParsed === "object") {
         this.data = legacyParsed;
         console.log("[beautify] imported config from legacy note " + legacy);
-        await this.write();
+        this.missingAtBoot = true;
         return;
       }
     }
@@ -181,7 +210,15 @@ class ConfigNote {
       }
     }
     this.data = data || {};
-    await this.write();
+    // The note does not exist. That is either a genuine first run, or a
+    // device whose sync has not delivered it yet — and the two cannot be
+    // told apart here. It matters: Remotely Save's default conflict rule is
+    // "keep_newer", so a note created from this default/legacy memory now
+    // would be NEWER than the real one on the remote, win on the next sync
+    // and replace everybody's settings. So the note is NOT written at boot:
+    // the first real writeSlot() creates it, and a note that arrives before
+    // that is adopted instead of overwritten (see write()).
+    this.missingAtBoot = true;
   }
   async #readNote(path) {
     try {
@@ -195,12 +232,79 @@ class ConfigNote {
     }
     return null;
   }
+  // Is `raw` the text this instance last wrote or adopted? BOM-insensitive:
+  // vault.read strips a leading U+FEFF, adapter.read (the adoption's reader)
+  // does not. False whenever there is no baseline at all (absent/unreadable
+  // boot).
+  sameDisk(raw) {
+    if (typeof raw !== "string" || typeof this.lastWritten !== "string") return false;
+    return raw === this.lastWritten || stripBom(raw) === stripBom(this.lastWritten);
+  }
+  // Does the memory mirror a disk copy at all (false after an absent or
+  // unreadable boot, until a note is adopted or written)?
+  hasBaseline() {
+    return typeof this.lastWritten === "string";
+  }
+  // Hand the disk copy to the plugin's adoption (slot-level merge + rebind).
+  // true = adopted; "busy" = another adoption is in flight; false = the copy
+  // cannot be adopted (not readable, not there).
+  async __adoptDisk() {
+    const plugin = this.plugin;
+    const adopt = plugin && plugin.__adoptExternalConfig;
+    if (typeof adopt !== "function") return false;
+    // That adoption rebinds the memory and flushes the local dirty slots
+    // itself. A write that went ahead now would put the PRE-adoption memory
+    // over the very copy it is taking in, and the next echo check would then
+    // adopt that stale text back — the synced change would be lost.
+    if (plugin.__cfgAdopting) return "busy";
+    try {
+      return (await adopt.call(plugin, true)) === true;
+    } catch (e) {
+      console.error("[beautify] failed to adopt the config note before writing:", e);
+      return false;
+    }
+  }
+  // May the memory be written over the disk text `raw`?
+  //   true      — it is the copy this instance last wrote or adopted;
+  //   "adopted" — it was somebody else's and the adoption has taken it in
+  //               (that flushes whatever local slots were kept, by itself);
+  //   false     — not now: nothing is written and the caller retries later.
+  async __mayWriteOver(raw) {
+    if (this.sameDisk(raw)) {
+      this.unreadableSince = 0;
+      return true;
+    }
+    const verdict = await this.__adoptDisk();
+    if (verdict === true) {
+      this.unreadableSince = 0;
+      return "adopted";
+    }
+    // Never over a copy that could not be adopted while the memory is not
+    // itself a disk copy (the note was absent or unreadable at boot, so the
+    // memory is default/legacy data) — that is how an empty or half-written
+    // note from a sync client used to be filled with defaults, which then
+    // won the sync as the newest copy. Nor while another adoption is busy.
+    if (verdict === "busy" || !this.hasBaseline()) return false;
+    // The memory IS a last-good copy and the disk is unreadable: most likely
+    // a sync client mid-write. Leave it alone at first — the backoff retries
+    // and the adoption takes over as soon as the text reads back. Only a copy
+    // that STAYS unreadable, unchanged, is rewritten from memory (a broken
+    // hand edit, or a write of ours that was cut short); one that is still
+    // changing is still being written by somebody else.
+    const now = Date.now();
+    if (!this.unreadableSince || raw.length !== this.unreadableLen) {
+      this.unreadableSince = now;
+      this.unreadableLen = raw.length;
+      return false;
+    }
+    return now - this.unreadableSince >= 15000;
+  }
   async write() {
     const __start = Date.now();
     let __t = Date.now();
-    const body = JSON.stringify(this.data, null, 2);
-    const __strMs = Date.now() - __t;
+    let __strMs = 0;
     const vault = this.plugin.app.vault;
+    this.writing = true;
     try {
       let file = vault.getFileByPath(CONFIG_NOTE);
       if (!(file instanceof obsidian.TFile)) {
@@ -213,6 +317,17 @@ class ConfigNote {
             ? await adapter.exists(CONFIG_NOTE)
             : false;
         if (!exists) {
+          // No note at boot, and a sync plugin may still be delivering the
+          // real one: a note created now from default/legacy memory would be
+          // the NEWEST copy and win the sync (see load()). Held back while
+          // that can be the case; the slots stay dirty and the backoff retries.
+          if (this.missingAtBoot) {
+            const mayDeliver = this.plugin.__syncMayDeliverConfigNote;
+            if (typeof mayDeliver === "function" && (await mayDeliver.call(this.plugin))) return false;
+          }
+          __t = Date.now();
+          const body = JSON.stringify(this.data, null, 2);
+          __strMs = Date.now() - __t;
           const text =
             "本笔记由 Beautify 插件维护,存储插件配置;下方 json 块为机器生成,可随库在多设备间同步。\n\n```json\n" +
             body +
@@ -220,22 +335,69 @@ class ConfigNote {
           await vault.create(CONFIG_NOTE, text);
           this.lastWritten = text;
           this.dirtySlots.clear();
+          this.missingAtBoot = false;
+          this.unreadable = false;
+          this.unreadableSince = 0;
+          // the note exists now: whatever waited for it may proceed
+          const created = this.plugin.__onConfigNoteCreated;
+          if (typeof created === "function") created.call(this.plugin);
           return;
         }
+        // Absent at boot, on disk now: it came from outside (a sync client
+        // delivering the real settings). Only the adoption may take it —
+        // never the index wait or the adapter fallback below, which would put
+        // our default/legacy memory over it.
+        if (this.missingAtBoot) return false;
         file = await this.#awaitIndexed();
       }
       if (file instanceof obsidian.TFile) {
         __t = Date.now();
         const raw = await vault.read(file);
         const __readMs = Date.now() - __t;
+        // Not the text this instance last wrote or adopted: a sync client or
+        // a hand edit the watcher has not reported yet, or a note that turned
+        // up after an absent / unreadable boot. Writing now would replace it
+        // with stale memory — the "icons vanished between two machines"
+        // class of incident. Adopt it first; the adoption keeps the slots
+        // changed locally and flushes them itself right behind this write
+        // (memory that never mirrored a disk copy yields to the disk).
+        const verdict = await this.__mayWriteOver(raw);
+        if (verdict !== true) {
+          if (verdict === "adopted") {
+            // (an echo — the text flipped back between the two reads — adopts
+            // nothing and schedules no flush of its own)
+            if (!this.dirty && this.dirtySlots.size) {
+              this.dirty = true;
+              enqueueConfigFlush(this);
+            }
+            return;
+          }
+          return false; // nothing written: the slots stay dirty, a backoff retry follows
+        }
+        __t = Date.now();
+        const body = JSON.stringify(this.data, null, 2);
+        __strMs = Date.now() - __t;
         __t = Date.now();
         const next = replaceJsonBlock(raw, body);
         const __splMs = Date.now() - __t;
         __t = Date.now();
-        await vault.modify(file, next);
+        // next === raw: either nothing changed, or the note's json block is
+        // UNTERMINATED and replaceJsonBlock left it alone on purpose — that
+        // one must not pass for a successful save.
+        if (next === raw) {
+          if (!jsonBlockIsClosed(raw))
+            throw new Error(
+              "[beautify] the config note's json block is unterminated; refusing to overwrite it"
+            );
+        } else {
+          await vault.modify(file, next);
+        }
+        const __modMs = Date.now() - __t;
         this.lastWritten = next;
         this.dirtySlots.clear();
-        const __modMs = Date.now() - __t;
+        this.missingAtBoot = false;
+        this.unreadable = false;
+        this.unreadableSince = 0;
         const __all = Date.now() - __start;
         if (this.plugin.__traceMark) {
           this.plugin.__traceMark("config.write总计", __all);
@@ -268,10 +430,26 @@ class ConfigNote {
         if (adapter && typeof adapter.write === "function") {
           const raw =
             typeof adapter.read === "function" ? await adapter.read(CONFIG_NOTE) : "";
+          // the same rule as the indexed path above: only a copy that is ours
+          // gets our memory over it — anything else is adopted first or waits
+          const verdict = await this.__mayWriteOver(raw);
+          if (verdict !== true) return verdict === "adopted" ? undefined : false;
+          __t = Date.now();
+          const body = JSON.stringify(this.data, null, 2);
+          __strMs = Date.now() - __t;
           const next = replaceJsonBlock(raw, body);
-          await adapter.write(CONFIG_NOTE, next);
+          // (same refusal as the indexed path: an unterminated block is left alone)
+          if (next === raw) {
+            if (!jsonBlockIsClosed(raw))
+              throw new Error("[beautify] the config note's json block is unterminated; refusing to overwrite it");
+          } else {
+            await adapter.write(CONFIG_NOTE, next);
+          }
           this.lastWritten = next;
           this.dirtySlots.clear();
+          this.missingAtBoot = false;
+          this.unreadable = false;
+          this.unreadableSince = 0;
         } else {
           console.error("[beautify] the config note exists but was never indexed; write skipped");
         }
@@ -282,6 +460,8 @@ class ConfigNote {
       // documented v2.7.3 intent — write() swallowing the error here used to
       // clear the flag even when nothing reached disk).
       throw e;
+    } finally {
+      this.writing = false;
     }
   }
   #awaitIndexed(retries = 30) {
@@ -319,7 +499,9 @@ class ConfigNote {
     return this.writeQueue;
   }
   async flush() {
-    // Force any pending debounced write out now (quit / unload paths).
+    // Force any pending write out now (quit / unload paths): the debounced
+    // timer, AND data left dirty behind a backoff retry — clearing that
+    // timer without flushing used to drop the data at unload.
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -327,9 +509,15 @@ class ConfigNote {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
-      enqueueConfigFlush(this);
     }
-    await this.writeQueue;
+    if (this.dirty) enqueueConfigFlush(this);
+    // A write may adopt an external copy and queue the merged flush behind
+    // itself — settle on the LAST link of the chain, not the current one.
+    let queue;
+    do {
+      queue = this.writeQueue;
+      await queue;
+    } while (queue !== this.writeQueue);
   }
 }
 
@@ -356,6 +544,13 @@ function replaceJsonBlock(raw, body) {
   const close = lines.findIndex((l, i) => i > open && l.trimEnd() === "```");
   if (close === -1) return raw; // unterminated — leave untouched
   return [...lines.slice(0, open + 1), ...fenced, ...lines.slice(close)].join("\n");
+}
+const stripBom = (s) => (s.charCodeAt(0) === 0xfeff ? s.slice(1) : s);
+// Does the note carry a complete ```json block (opener AND closer)?
+function jsonBlockIsClosed(raw) {
+  const lines = String(raw).split("\n");
+  const open = lines.findIndex((l) => l.trimEnd() === "```json");
+  return open !== -1 && lines.findIndex((l, i) => i > open && l.trimEnd() === "```") !== -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +720,13 @@ class OrderStore {
     // Only a real migration (or a first-ever save) rewrites the slot; a
     // steady-state load must not touch the config note at all.
     if (migrated) {
+      // No config note on this device at boot: the migrated index stays in
+      // memory only. Saving it now would CREATE the note from pre-tree data
+      // — and being the newest copy, win the sync against the real one (see
+      // ConfigNote.load). The note arriving later is adopted wholesale; the
+      // first real change creates it, and __onConfigNoteCreated then runs
+      // this migration again to put the tree in.
+      if (this.plugin.config && this.plugin.config.missingAtBoot) return;
       this.dirty = true;
       await this.#enqueueSave();
     }
@@ -798,9 +1000,48 @@ class OrderCore {
       this.dragViews.clear();
     });
     this.plugin.registerEvent(
-      this.plugin.app.workspace.on("quit", (cancel) => cancel.add(() => this.store.flush()))
+      this.plugin.app.workspace.on("quit", (cancel) => {
+        // Obsidian closes through a full-screen "Saving…" overlay and holds
+        // the window open for EVERY task added to the quit collector
+        // (asar 1.14.5: trigger("quit", collector); unless the collector is
+        // empty → overlay + await Promise.all → window.close()). Adding one
+        // unconditionally, as this used to, put every close through that
+        // path even with nothing to save. Only a plugin that really owes the
+        // config note a write holds the app open now.
+        if (!this.hasPending()) return;
+        // never reject: a rejected task leaves "Saving…" up for good
+        cancel.add(() => this.flushAll().catch(() => {}));
+      })
     );
-    this.plugin.register(() => void this.store.flush());
+    // The last attempt at unload — and nothing after it: a backoff timer that
+    // outlived the plugin would let this dead instance write over the file its
+    // successor (or a reload) is managing by then.
+    const noRetryAfterUnload = () => {
+      const cfg = this.plugin.config;
+      if (cfg && cfg.retryTimer) {
+        clearTimeout(cfg.retryTimer);
+        cfg.retryTimer = null;
+      }
+    };
+    this.plugin.register(() => void this.flushAll().then(noRetryAfterUnload, noRetryAfterUnload));
+  }
+  // Anything this plugin still owes Beautify.md? A debounced or backoff
+  // timer, unsaved slots/order data, a write in flight, or an index sync
+  // (rename/delete) that has not run yet and may schedule a save.
+  hasPending() {
+    const cfg = this.plugin.config;
+    const st = this.store;
+    return !!(
+      (this.syncPending || 0) > 0 ||
+      (st && (st.dirty || st.timer !== null)) ||
+      (cfg && (cfg.writing || cfg.dirty || cfg.flushTimer || cfg.retryTimer))
+    );
+  }
+  // Let queued index syncs land first — they may schedule one more save —
+  // then push order + config out (quit and unload paths).
+  async flushAll() {
+    await this.chain;
+    await this.store.flush();
   }
   // Patch FileExplorer.prototype.getSortedFolderItems once a view exists
   // (retrying on layout-change, matching the original's cold-start care).
@@ -911,9 +1152,16 @@ class OrderCore {
     const store = this.store;
     const refresh = () => this.refresh();
     const enqueue = (label, fn) => {
-      this.chain = this.chain.then(fn).catch((e) => {
-        console.error("[beautify] failed to update the saved order after " + label + ":", e);
-      });
+      // counted so hasPending() can see a sync that has not run yet
+      this.syncPending = (this.syncPending || 0) + 1;
+      this.chain = this.chain
+        .then(fn)
+        .catch((e) => {
+          console.error("[beautify] failed to update the saved order after " + label + ":", e);
+        })
+        .finally(() => {
+          this.syncPending -= 1;
+        });
     };
     this.plugin.registerEvent(
       plugin.app.vault.on("rename", (file, oldPath) => {
@@ -2717,12 +2965,22 @@ function bnTaskDateEditorExtension(plugin) {
           }
           if (touched) continue;
           for (const rg of taskDateHideRanges(line.text)) {
-            out.push(Decoration.replace(line.from + rg.from, line.from + rg.to));
+            // A decoration is a SPEC; its span comes from .range(from, to).
+            // The two-number form used here built a range-less object, made
+            // Decoration.set throw, and the catch below turned that into an
+            // empty set — so this hiding never took effect in an editor.
+            out.push(Decoration.replace({}).range(line.from + rg.from, line.from + rg.to));
           }
         }
       }
       return Decoration.set(out, true);
     } catch (e) {
+      // keep the view alive no matter what — but say so ONCE: swallowed per
+      // update, a broken build reads exactly like "nothing to hide"
+      if (!plugin.__bnTaskDecoErrLogged) {
+        plugin.__bnTaskDecoErrLogged = true;
+        console.error("[beautify] task date decorations could not be built (date fields stay visible in the editor):", e);
+      }
       try {
         return Decoration.set([], true);
       } catch (e2) {
@@ -4139,6 +4397,9 @@ const VIEW_MODE_STATES = {
   live: { mode: "source", source: false },
   source: { mode: "source", source: true },
 };
+// Self-check re-probe delays after the first pass (layout-ready + 800ms):
+// a fault is reported only when it survives all of them (~31s in total).
+const DIAG_RETRY_MS = [2000, 4000, 8000, 16000];
 function sanitizeTaskMeta(src) {
   const out = {};
   if (src && typeof src === "object") {
@@ -4207,6 +4468,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     super(...arguments);
     // orchestration
     this.config = new ConfigNote(this);
+    this.__bootAt = Date.now(); // for __syncMayDeliverConfigNote's grace period
     this.order = null; // OrderCore, set in onload
     this.settings = Object.assign({}, HOST_DEFAULTS);
     this.settingsTab = null;
@@ -6156,6 +6418,21 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       return null;
     }
   }
+  // A device that had no Beautify.md at boot may simply not have received it
+  // yet — a sync client still working through the vault. Creating the note
+  // now from default/legacy memory would make it the NEWEST copy, and Remotely
+  // Save's default conflict rule ("keep_newer") then spreads it over every
+  // device's real settings. So creation waits while a sync plugin is running
+  // and for a grace period after boot (a sync on boot starts a little after
+  // the plugins do) — but never for more than a few minutes, so a vault that
+  // really has no note still gets one.
+  __syncMayDeliverConfigNote() {
+    const rs = this.__remoteSyncPlugin();
+    if (!rs) return false;
+    const since = Date.now() - (this.__bootAt || 0);
+    if (since >= 10 * 60 * 1000) return false;
+    return !!rs.isSyncing || since < 2 * 60 * 1000;
+  }
   __remoteSyncAvailable() {
     if (this.__remoteSyncPlugin()) return true;
     try {
@@ -6761,10 +7038,13 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     this.__scheduleTaskRefresh();
   }
   onTaskFileRenamed(file, oldPath) {
+    // carry the entry over under the new path — it used to be read AFTER
+    // the delete, so it was always gone and the dashboard dropped the note's
+    // tasks until the re-read below landed
+    const tasks = this.__taskIndex.get(oldPath);
     this.__taskIndex.delete(oldPath);
     this.__bumpTaskVersion();
     if (file instanceof obsidian.TFile) {
-      const tasks = this.__taskIndex.get(oldPath);
       if (tasks) this.__taskIndex.set(file.path, tasks);
       void this.__taskIndexFile(file, true);
     }
@@ -6935,13 +7215,17 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     });
     return done;
   }
+  // Rewrites one task line; resolves to whether the line really was replaced
+  // (false when it was not found or the write failed).
   async replaceTaskLine(file, rawLine, newLine) {
     try {
-      await this.__replaceLine(file, rawLine, newLine);
+      const replaced = await this.__replaceLine(file, rawLine, newLine);
       await this.__taskIndexFile(file);
       this.__scheduleTaskRefresh();
+      return replaced === true;
     } catch (e) {
       console.error("[beautify] failed to rewrite the task line:", e);
+      return false;
     }
   }
   // Remove the task LINE from its note (the edit modal's delete button).
@@ -7360,29 +7644,36 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         const text = key.slice(sep + 1);
         const entry = meta[key] || {};
         const file = this.app.vault.getAbstractFileByPath(path);
-        if (file instanceof obsidian.TFile) {
-          try {
-            const content = await this.app.vault.cachedRead(file);
-            const task = scanTasks(content).find((t) => t.text === text || t.body === text || t.description === text);
-            if (task) {
-              const next = Object.assign({}, task);
-              if (entry.created && !next.createdDate) next.createdDate = new Date(entry.created).toISOString().slice(0, 10);
-              if (entry.done && !next.doneDate) next.doneDate = new Date(entry.done).toISOString().slice(0, 10);
-              if (entry.icon && !next.icon) next.icon = entry.icon;
-              if (next.status === "done" && next.doneDate) {
-                /* keep as is */
-              }
-              await this.replaceTaskLine(file, task.raw, serializeTaskLine(next));
+        // A note that is not on this device (yet — a sync still delivering
+        // the vault) keeps its entry: dropping it here deleted the only copy
+        // of its dates/icon, and that deletion was then synced to every
+        // other device.
+        if (!(file instanceof obsidian.TFile)) continue;
+        try {
+          const content = await this.app.vault.cachedRead(file);
+          const task = scanTasks(content).find((t) => t.text === text || t.body === text || t.description === text);
+          if (task) {
+            const next = Object.assign({}, task);
+            if (entry.created && !next.createdDate) next.createdDate = new Date(entry.created).toISOString().slice(0, 10);
+            if (entry.done && !next.doneDate) next.doneDate = new Date(entry.done).toISOString().slice(0, 10);
+            if (entry.icon && !next.icon) next.icon = entry.icon;
+            if (next.status === "done" && next.doneDate) {
+              /* keep as is */
             }
-          } catch (e) {
-            console.error("[beautify] failed to migrate a legacy task entry:", e);
+            const written = await this.replaceTaskLine(file, task.raw, serializeTaskLine(next));
+            // the line was not rewritten (it changed meanwhile, or the write
+            // failed): its dates/icon exist nowhere else — keep the entry
+            if (written !== true) continue;
           }
+        } catch (e) {
+          console.error("[beautify] failed to migrate a legacy task entry:", e);
+          continue; // not written — try again next time
         }
         delete meta[key];
         changed = true;
       }
       if (changed) {
-        this.settings.taskMeta = {};
+        this.settings.taskMeta = meta; // what is LEFT — entries kept above stay
         await this.saveSettings();
         console.log("[beautify] migrated legacy task metadata to inline emoji fields");
       }
@@ -7474,7 +7765,9 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         ev.stopPropagation();
         ev.preventDefault();
         const p = hostRef.__btnPath.get(this);
-        if (p) void hostRef.create(p);
+        // report like the menu item and the command do — unhandled, a failed
+        // create (name conflict, folder gone) just did nothing at all
+        if (p) void hostRef.create(p).catch((e) => hostRef.report(e));
       });
       item.__bnAddBtn = btn;
     }
@@ -7920,10 +8213,11 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       if (!this.alive) return false;
       const cfg = this.config;
       const file = this.app.vault.getFileByPath(CONFIG_NOTE);
-      if (!(file instanceof obsidian.TFile)) return false;
       // the poll path (__startConfigWatch) reads the DISK: when Obsidian's
       // watcher missed the sync client's write, cachedRead would still hand
-      // back the pre-sync text
+      // back the pre-sync text. Reading through the adapter needs no index, so
+      // a note the vault has not taken in yet can be adopted that way too.
+      if (!fromDisk && !(file instanceof obsidian.TFile)) return false;
       const raw = fromDisk
         ? await this.app.vault.adapter.read(CONFIG_NOTE)
         : await this.app.vault.cachedRead(file);
@@ -7934,11 +8228,24 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         );
         return false;
       }
-      if (cfg.lastWritten === raw) return true; // echo of our own write
+      if (cfg.sameDisk(raw)) return true; // echo of our own write / an already adopted copy
+      // Memory that never mirrored a disk copy (note absent or unreadable at
+      // boot) is default/legacy data: the note in hand IS the real settings
+      // and wins outright, local unflushed slots included — letting those
+      // win would write a default host slot over the user's real one.
+      const noBaseline = !cfg.hasBaseline();
       // Slot-level merge: slots we mutated but haven't flushed win over the
       // external state; everything else is adopted wholesale.
-      const dirtySlots = cfg.dirtySlots instanceof Set ? Array.from(cfg.dirtySlots) : [];
+      const dirtySlots =
+        !noBaseline && cfg.dirtySlots instanceof Set ? Array.from(cfg.dirtySlots) : [];
       for (const k of dirtySlots) parsed[k] = cfg.data ? cfg.data[k] : undefined;
+      // A slot the external note does not carry AT ALL is not a deletion —
+      // this plugin always writes every slot. Such a note (empty, or cut
+      // down by a broken start on another device) used to blank the host
+      // settings and the in-memory icon map here, and the next order save
+      // then wrote an icon-less tree over it. Keep what the local copy has.
+      for (const k of Object.keys(cfg.data || {}))
+        if (!Object.prototype.hasOwnProperty.call(parsed, k)) parsed[k] = cfg.data[k];
       const hostChanged = JSON.stringify(parsed.host) !== JSON.stringify(cfg.data.host);
       const orderChanged =
         JSON.stringify(parsed.orderEditor) !== JSON.stringify(cfg.data.orderEditor);
@@ -7948,7 +8255,12 @@ const BeautifyPlugin = class extends obsidian.Plugin {
           (dirtySlots.length ? ", local unflushed slots kept for now: " + dirtySlots.join(", ") : "")
       );
       cfg.data = parsed;
-      cfg.lastWritten = null; // memory and disk differ until the merged flush lands
+      // the disk text this memory now mirrors — write() compares against it
+      cfg.lastWritten = raw;
+      cfg.missingAtBoot = false;
+      cfg.unreadable = false;
+      cfg.unreadableSince = 0;
+      if (noBaseline && cfg.dirtySlots) cfg.dirtySlots.clear(); // nothing local is kept
       if (dirtySlots.length) {
         cfg.dirty = true;
         void enqueueConfigFlush(cfg);
@@ -8029,7 +8341,15 @@ const BeautifyPlugin = class extends obsidian.Plugin {
             const ok = await this.__adoptExternalConfig(true);
             if (ok !== false) this.__cfgStat = { mtime: st.mtime, size: st.size };
           } else if (!seen) {
-            this.__cfgStat = { mtime: st.mtime, size: st.size };
+            // First sighting. A note that was MISSING or unreadable at boot
+            // has no in-memory copy yet, and the watcher may never report the
+            // sync client's write — adopt it now instead of only noting its
+            // stat, or it would wait for the NEXT change of the file.
+            const ok =
+              this.config && !this.config.hasBaseline()
+                ? await this.__adoptExternalConfig(true)
+                : undefined;
+            if (ok !== false) this.__cfgStat = { mtime: st.mtime, size: st.size };
           }
         }
       } catch (e) {
@@ -8118,6 +8438,20 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         "[beautify] auto icon skipped for " +
           pending.length +
           " files created within 1s (looks like a sync/rename storm, not a human)"
+      );
+      return;
+    }
+    // While Remotely Save is syncing, a "created" note arrived from another
+    // device, which already assigned its icon in ITS Beautify.md — a random
+    // one here would only start a conflict between the two copies. The same
+    // goes while this device has no config note at all: the real icons are
+    // still on their way, and the save would create a note of our own.
+    const rs = this.__remoteSyncPlugin();
+    if (rs && (rs.isSyncing || (this.config && this.config.missingAtBoot))) {
+      console.log(
+        "[beautify] auto icon skipped for " +
+          pending.length +
+          " file(s) created during a sync / before the config note arrived on this device"
       );
       return;
     }
@@ -8334,7 +8668,7 @@ const BeautifyPlugin = class extends obsidian.Plugin {
       text: zh ? "＋ 新建子页面" : "＋ New sub-page",
     });
     add.addEventListener("click", () => {
-      if (this.service) void this.create(folder);
+      if (this.service) void this.create(folder).catch((e) => this.report(e));
     });
   }
   renderChildRow(el, child, opts, depth) {
@@ -8587,11 +8921,44 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     }
   }
 
+  // Beautify.md has just been written for the first time on this device. An
+  // order migration that was held back while the note was missing (see
+  // OrderStore.load) completes now: re-running the load finds the note there
+  // and saves the tree, exactly as a boot with a present note would.
+  __onConfigNoteCreated() {
+    const store = this.order && this.order.store;
+    if (!store || !store.migratedToTree) return;
+    void store.load().then(
+      () => {
+        if (!this.order || !this.order.store || !this.order.store.migratedToTree) return;
+        void this.saveSettings(); // strips the legacy flat host icons, as onload does
+        this.refresh();
+      },
+      (e) => console.error("[beautify] failed to finish the held-back order migration:", e)
+    );
+  }
+
+  // The one startup state worth a Notice: Beautify.md is there but carries no
+  // readable json block. Runs 20s after layout-ready, so a sync that was
+  // merely mid-write has finished and cleared the flag first.
+  __warnUnreadableConfig() {
+    if (!this.alive || !this.config.unreadable) return;
+    console.error("[beautify] Beautify.md exists but has no readable json block; running on defaults without touching the file");
+    new obsidian.Notice(
+      this.isZh()
+        ? "Beautify:库根目录的 Beautify.md 存在但无法解析(内容为空、被截断或 JSON 有误)。为避免覆盖,插件暂按默认设置运行,不会改动该文件;若它随后同步完整会自动恢复。持续出现时,请用文件恢复或备份还原该文件。"
+        : "Beautify: Beautify.md exists but cannot be parsed (empty, truncated or invalid JSON). To avoid overwriting it, Beautify runs on default settings and leaves the file alone; it recovers by itself once the note becomes readable. If this keeps happening, restore the file from File Recovery or a backup.",
+      12000
+    );
+  }
+
   // ---- self-diagnostics -----------------------------------------------------------
   // Probes the live explorer: is the order prototype patch applied, are the
   // Branch Note instance wrappers mounted, does the saved order actually
-  // render? One Notice summarises it.
-  __diagnose() {
+  // render? One Notice summarises it — and only for a fault that is still
+  // there on the pass after the last delay below.
+  __diagnose(attempt = 0) {
+    if (!this.alive) return; // a re-probe timer outliving the plugin
     const problems = [];
     const views = explorerViews(this.app);
     let wrapped = 0;
@@ -8619,7 +8986,13 @@ const BeautifyPlugin = class extends obsidian.Plugin {
         }
       }
     }
-    if (!views.length) problems.push("未找到文件列表视图");
+    // NO explorer view at all is not a fault of this plugin and is never
+    // reported: on a phone the file list lives in the side drawer and is
+    // routinely not mounted yet this early in the launch (this used to raise
+    // "0 views ⚠️" on Android), and with the core file explorer off there
+    // never is one. It is mounted on the next layout-change
+    // (__bootRetryMount / syncViews). Only a view that EXISTS but stayed
+    // unpatched is ours to answer for.
     if (views.length && !patched) problems.push("排序原型补丁未挂载");
     if (views.length && wrapped === 0) problems.push("首页层未挂到文件列表(实例补丁缺失)");
     if (views.length && delegated === 0) problems.push("文件夹点击监听为 0(点击打开首页因此失效)");
@@ -8658,9 +9031,25 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     const head =
       "Beautify v" + this.manifest.version + (zh ? " 诊断:" : " diagnostics:") + (ok ? "✅ 正常" : "⚠️ 异常");
     console.log("[beautify] " + head + "\n" + lines.join("\n"));
-    // v2.5.2: a healthy startup stays SILENT — the Notice only appears when
-    // the probe actually found problems
-    if (!ok) new obsidian.Notice(head + "\n" + lines.join("\n"), 15000);
+    if (ok) {
+      // healthy — including "healed since the previous pass"
+      if (this.__diagTimer) clearTimeout(this.__diagTimer);
+      this.__diagTimer = null;
+      return;
+    }
+    // v2.5.2: a healthy startup stays SILENT. An UNHEALTHY one stays silent
+    // too for the first passes: a slow phone launch, a vault still indexing
+    // or a file list not mounted yet look exactly like a broken patch at
+    // +800ms. Look again after each delay; the Notice goes out only from the
+    // last pass, and not at all once the view healed by itself.
+    if (attempt < DIAG_RETRY_MS.length) {
+      this.__diagTimer = setTimeout(() => {
+        this.__diagTimer = null;
+        if (this.alive) this.__diagnose(attempt + 1);
+      }, DIAG_RETRY_MS[attempt]);
+      return;
+    }
+    new obsidian.Notice(head + "\n" + lines.join("\n"), 15000);
   }
 
   // ---- diagnostics: duplicate rendered images --------------------------------------
@@ -8746,7 +9135,9 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     // v1.3.0: a v2 (flat) orderEditor slot was rewritten as the document tree
     // by store.load — rebind the host slot too so the legacy flat icons map
     // leaves the note and the conversion completes in one launch.
-    if (this.order && this.order.store && this.order.store.migratedToTree) {
+    // (Not when the note was absent at boot: that save would create it — see
+    // ConfigNote.load; the conversion then lands with the first real change.)
+    if (this.order && this.order.store && this.order.store.migratedToTree && !this.config.missingAtBoot) {
       void this.saveSettings();
     }
 
@@ -8975,6 +9366,8 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     // v2.10.4 ①: watch the config note so external changes (sync / hand
     // edits) are adopted instead of being clobbered by the next local write.
     this.registerEvent(this.app.vault.on("modify", (file) => this.__onConfigNoteModify(file)));
+    // ...and its first arrival on a device that had none (sync delivering it)
+    this.registerEvent(this.app.vault.on("create", (file) => this.__onConfigNoteModify(file)));
     // ...plus the watcher-independent channel (sync clients the vault never
     // reports): disk mtime poll + window focus → the same adoption
     this.__startConfigWatch();
@@ -8988,9 +9381,17 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     const _this = this;
     this.app.workspace.onLayoutReady(function () {
       _this.warnAboutLegacyPlugins();
+      // a config note that is present but unreadable is the one startup state
+      // worth telling the user about — but only if it is STILL unreadable
+      // once a running sync has had time to finish with it
+      _this.__cfgNoticeTimer = setTimeout(function () {
+        _this.__cfgNoticeTimer = null;
+        _this.__warnUnreadableConfig();
+      }, 20000);
       // build the task index once the vault is settled
       if (_this.settings.enableTasks) {
         setTimeout(function () {
+          if (!_this.alive) return; // the plugin was turned off meanwhile
           void _this.__taskIndexAll();
         }, 1200);
       }
@@ -9094,6 +9495,14 @@ const BeautifyPlugin = class extends obsidian.Plugin {
     if (this.__cfgAdoptTimer) {
       clearTimeout(this.__cfgAdoptTimer);
       this.__cfgAdoptTimer = null;
+    }
+    if (this.__diagTimer) {
+      clearTimeout(this.__diagTimer);
+      this.__diagTimer = null;
+    }
+    if (this.__cfgNoticeTimer) {
+      clearTimeout(this.__cfgNoticeTimer);
+      this.__cfgNoticeTimer = null;
     }
     if (this.__autoIconWindow) {
       clearTimeout(this.__autoIconWindow);
